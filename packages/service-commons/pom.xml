@@ -90,6 +90,19 @@
       <artifactId>spring-jdbc</artifactId>
       <optional>true</optional>
     </dependency>
+
+    <!--
+      spring-boot-starter-jdbc — chỉ để compile hạ tầng **read replica** (`SL-4.4`):
+      `HikariDataSource` (pool đọc) + `DataSourceAutoConfiguration` (mốc thứ tự auto-config).
+      Optional như các dependency hạ tầng khác: service không có DB không bị kéo Hikari, và
+      `ReadRoutingAutoConfiguration` tự tắt nhờ `@ConditionalOnClass(AbstractRoutingDataSource,
+      HikariDataSource)`.
+    -->
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-jdbc</artifactId>
+      <optional>true</optional>
+    </dependency>
     <dependency>
       <groupId>org.slf4j</groupId>
       <artifactId>slf4j-api</artifactId>

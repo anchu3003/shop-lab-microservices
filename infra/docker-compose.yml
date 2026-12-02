@@ -46,6 +46,9 @@ services:
       POSTGRES_DB_PAYMENT: ${POSTGRES_DB_PAYMENT:-payment}
       POSTGRES_DB_NOTIFICATION: ${POSTGRES_DB_NOTIFICATION:-notification}
       POSTGRES_DB_SEARCH: ${POSTGRES_DB_SEARCH:-search}
+      # SL-4.4: role streaming replication cho replica (tạo bởi init/02-create-replication-user.sh).
+      POSTGRES_REPLICATION_USER: ${POSTGRES_REPLICATION_USER:-replicator}
+      POSTGRES_REPLICATION_PASSWORD: ${POSTGRES_REPLICATION_PASSWORD:?POSTGRES_REPLICATION_PASSWORD chưa set — cp .env.example .env rồi chạy lại}
     ports:
       - "${POSTGRES_PORT:-5432}:5432"
     volumes:
@@ -59,6 +62,59 @@ services:
       timeout: 5s
       retries: 12
       start_period: 10s
+    networks:
+      - shoplab-net
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL READ REPLICA — streaming replication thật (SL-4.4, ADR-0011).
+  #
+  # Không dùng image khác, không giả lập lag: replica là Postgres thật, chạy `pg_basebackup -R` một
+  # lần rồi replay WAL liên tục từ primary ⇒ **lag là lag thật** và đo được.
+  #
+  # `default_transaction_read_only=on`: ghi vào replica phải FAIL. Đây là bảo hiểm cho lỗi routing —
+  # nếu một đường ghi lỡ đi sang replica, ta thấy lỗi ngay chứ không "ghi vào bản sao rồi mất".
+  #
+  # ⚠️ Cần role replication trên primary ⇒ init script `02-create-replication-user.sh` chỉ chạy khi
+  # volume primary còn RỖNG. Nâng cấp từ trước SL-4.4 phải `bash tools/reset-infra.sh` một lần.
+  # ---------------------------------------------------------------------------
+  postgres-replica:
+    image: postgres:16-alpine
+    container_name: shoplab-postgres-replica
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/replica/entrypoint.sh"]
+    environment:
+      # `default_transaction_read_only` chặn ghi, nhưng role `shoplab` vẫn là superuser của chính
+      # nó ⇒ read-only là ràng buộc **vận hành**, không phải ranh giới bảo mật.
+      POSTGRES_USER: ${POSTGRES_USER:-shoplab}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD chưa set — cp .env.example .env rồi chạy lại}
+      POSTGRES_REPLICATION_USER: ${POSTGRES_REPLICATION_USER:-replicator}
+      POSTGRES_REPLICATION_PASSWORD: ${POSTGRES_REPLICATION_PASSWORD:?POSTGRES_REPLICATION_PASSWORD chưa set — cp .env.example .env rồi chạy lại}
+      PRIMARY_HOST: postgres
+      PRIMARY_PORT: 5432
+      # Passfile TƯỜNG MINH (không dựa vào $HOME): script entrypoint chạy bằng root nhưng server drop
+      # xuống user `postgres` ⇒ `~/.pgpass` của root không dùng được (bẫy đã gặp — xem entrypoint.sh).
+      PGPASSFILE: /var/lib/postgresql/.pgpass
+    ports:
+      - "${POSTGRES_REPLICA_PORT:-5433}:5432"
+    volumes:
+      - shoplab-pg-replica-data:/var/lib/postgresql/data
+      - ./replica:/replica:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      # Healthy = nhận connection **và** đúng là standby. Chỉ `pg_isready` thì một replica lỡ chạy ở
+      # chế độ primary (basebackup hỏng) vẫn báo healthy — sai đúng cái cần kiểm.
+      test:
+        - CMD-SHELL
+        - >-
+          pg_isready -q -U "$$POSTGRES_USER" -d "$$POSTGRES_USER" &&
+          [ "$$(psql -U "$$POSTGRES_USER" -d "$$POSTGRES_USER" -tAc 'select pg_is_in_recovery()')" = t ]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      # basebackup lần đầu phải copy cả cụm (máy dev: vài giây) rồi replay backlog WAL.
+      start_period: 60s
     networks:
       - shoplab-net
 
@@ -298,6 +354,15 @@ services:
       SHOPLAB_CATALOG_CACHE_LOCK_TTL: ${SHOPLAB_CATALOG_CACHE_LOCK_TTL:-2s}
       SHOPLAB_CATALOG_CACHE_LOCK_WAIT: ${SHOPLAB_CATALOG_CACHE_LOCK_WAIT:-100ms}
       SHOPLAB_CATALOG_CACHE_KEY_PREFIX: ${SHOPLAB_CATALOG_CACHE_KEY_PREFIX:-catalog:v1}
+      # SL-4.4: read replica (ADR-0011). `SHOPLAB_READ_REPLICA_ENABLED=false` là công tắc sự cố:
+      # đường đọc về primary ngay, không phải build lại image. Port trong network là 5432 (host 5433).
+      SHOPLAB_READ_REPLICA_ENABLED: ${SHOPLAB_READ_REPLICA_ENABLED:-true}
+      POSTGRES_REPLICA_HOST: postgres-replica
+      POSTGRES_REPLICA_PORT: 5432
+      DB_REPLICA_POOL_MAX_SIZE: ${DB_REPLICA_POOL_MAX_SIZE:-5}
+      SHOPLAB_REPLICA_LAG_WARN: ${SHOPLAB_REPLICA_LAG_WARN:-1s}
+      SHOPLAB_REPLICA_LAG_SAMPLE_INTERVAL: ${SHOPLAB_REPLICA_LAG_SAMPLE_INTERVAL:-1s}
+      SHOPLAB_REPLICA_LAG_WINDOW: ${SHOPLAB_REPLICA_LAG_WINDOW:-60}
       # SL-4.0: retention job (TD-29/TD-30) — nhịp dọn dùng chung + ngưỡng tuổi (xem .env.example).
       SHOPLAB_RETENTION_SWEEP_INTERVAL: ${SHOPLAB_RETENTION_SWEEP_INTERVAL:-1h}
       SHOPLAB_RETENTION_SWEEP_INITIAL_DELAY: ${SHOPLAB_RETENTION_SWEEP_INITIAL_DELAY:-5m}
@@ -314,6 +379,10 @@ services:
       # SL-3.6: broker không nằm trên critical path (outbox giữ event) nhưng chờ healthy để log
       # khởi động không đầy cảnh báo "chưa publish được".
       rabbitmq:
+        condition: service_started
+      # SL-4.4: `service_started` (không phải healthy) — replica cần basebackup lần đầu; service vẫn
+      # phải boot được (pool replica có initializationFailTimeout=-1) để đường GHI không phải chờ.
+      postgres-replica:
         condition: service_started
     healthcheck:
       test: ["CMD-SHELL", "wget -q --spider http://localhost:$${SERVER_PORT}/health || exit 1"]
@@ -490,11 +559,23 @@ services:
       # `release` (sweeper, TD-25) — consumer không có token người dùng.
       ORDER_SERVICE_CLIENT_SECRET: ${ORDER_SERVICE_CLIENT_SECRET:?ORDER_SERVICE_CLIENT_SECRET chưa set — cp .env.example .env rồi chạy lại}
       IDENTITY_SERVICE_TOKEN_URL: ${IDENTITY_SERVICE_TOKEN_URL:-http://identity-service:8081/v1/auth/service-token}
+      # SL-4.4: read replica cho `GET /v1/orders/**` (ADR-0011). Tắt bằng 1 env khi replica sự cố.
+      SHOPLAB_READ_REPLICA_ENABLED: ${SHOPLAB_READ_REPLICA_ENABLED:-true}
+      POSTGRES_REPLICA_HOST: postgres-replica
+      POSTGRES_REPLICA_PORT: 5432
+      DB_REPLICA_POOL_MAX_SIZE: ${DB_REPLICA_POOL_MAX_SIZE:-5}
+      SHOPLAB_REPLICA_LAG_WARN: ${SHOPLAB_REPLICA_LAG_WARN:-1s}
+      SHOPLAB_REPLICA_LAG_SAMPLE_INTERVAL: ${SHOPLAB_REPLICA_LAG_SAMPLE_INTERVAL:-1s}
+      SHOPLAB_REPLICA_LAG_WINDOW: ${SHOPLAB_REPLICA_LAG_WINDOW:-60}
     ports:
       - "${ORDER_SERVICE_PORT:-8087}:${ORDER_SERVICE_PORT:-8087}"
     depends_on:
       postgres:
         condition: service_healthy
+      # SL-4.4: replica phục vụ `GET /v1/orders/**`; `service_started` để đường GHI (checkout) không
+      # phải chờ basebackup lần đầu của replica.
+      postgres-replica:
+        condition: service_started
       identity-service:
         condition: service_healthy
       # SL-3.1: khai topology cần broker sống; `service_healthy` (không phải started) để lần khai
@@ -841,6 +922,9 @@ services:
 volumes:
   shoplab-pg-data:
     name: shoplab-pg-data
+  # SL-4.4: data dir riêng của replica — xoá volume này là replica basebackup lại từ đầu.
+  shoplab-pg-replica-data:
+    name: shoplab-pg-replica-data
   shoplab-redis-data:
     name: shoplab-redis-data
   shoplab-rabbitmq-data:

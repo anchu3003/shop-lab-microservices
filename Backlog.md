@@ -7,7 +7,7 @@
 | | |
 |---|---|
 | **Ticket đang làm** | — |
-| **Ticket tiếp theo** | `SL-4.4` — Read replica cho `catalog` + `order` (streaming thật) + routing read/write + đo replica lag |
+| **Ticket tiếp theo** | `SL-4.5` — Connection pool: đo điểm gãy (Hikari × pgbouncer) |
 | **Số ticket chi tiết hiện có** | 66 (Phase 0: 8 · Phase 1: 19 · Phase 2: 15 · Phase 3: 12 — đã archive · Phase 4: **13** — đang mở) |
 
 ---
@@ -317,7 +317,7 @@ chặn Phase 4**) · `TD-31` (không có refund) · `TD-33` (`min_price` chưa t
 | 1 | `SL-4.1` | **k6 harness + baseline**: 3 scenario · seed · `tools/load.sh` · tìm **điểm vỡ** đầu tiên | M | ✅ Done |
 | 2 | `SL-4.2` | **Cache-aside `catalog`** (TTL + jitter + **single-flight**) — trả phần cache của `TD-22` | M | ✅ Done |
 | 3 | `SL-4.3` | **Rate limit ở gateway** (token bucket Redis + Lua) — trả `TD-21` + phần limit của `TD-22` | M | ✅ Done |
-| 4 | `SL-4.4` | **Read replica** (streaming thật) + routing read/write + đo **replica lag** | M | Todo |
+| 4 | `SL-4.4` | **Read replica** (streaming thật) + routing read/write + đo **replica lag** | M | ✅ Done |
 | 5 | `SL-4.5` | **Connection pool**: đo điểm gãy (Hikari × pgbouncer) | S | Todo |
 | 6 | `SL-4.6` | **Partition `orders` theo tháng** + pruning + đo p99 list | M | Todo |
 | 7 | `SL-4.7` | **Flash sale (1/2)**: atomic stock counter (Redis Lua) + pre-warm | M | Todo |
@@ -341,7 +341,9 @@ chặn Phase 4**) · `TD-31` (không có refund) · `TD-33` (`min_price` chưa t
 
 **Debt sẽ trả trong phase**: `TD-6` (`4.9`) · ~~`TD-21` + `TD-22`~~ (**✅ đã trả ở `4.3`/`4.2`**) · `TD-23` + `TD-36` (`4.11`) · `TD-24` (`4.10`).
 **Debt phát sinh trong phase**: `TD-37` (load.sh chưa sample CPU từng container) · `TD-38` (k6 image chưa pin) · `TD-39`
-(invalidate trước commit) · `TD-40` (chi phí round-trip Redis của rate limit chưa tách được khỏi nhiễu).
+(invalidate trước commit) · `TD-40` (chi phí round-trip Redis của rate limit chưa tách được khỏi nhiễu) · `TD-41`
+(replica không auto-fallback) · `TD-42` (SELECT by-id thừa ở `save()`) · `TD-43` (`GET /v1/orders` không
+read-your-write) · `TD-44` (lag tự đếm — chờ metric Phase 6).
 **Debt còn mở sau phase (dự kiến)**: `TD-1`, `TD-2`, `TD-5`, `TD-8`–`TD-11`, `TD-13`, `TD-16`–`TD-20`, `TD-26`, `TD-31`–`TD-34` — §7.
 
 ### SL-4.0 — Retention job cho `outbox` · `processed_events` · `notification_logs` (trả `TD-29` + `TD-30`)
@@ -908,7 +910,7 @@ Testcontainers + 4 `RateLimitIT` HTTP thật), JaCoCo gate `ratelimit/*` đạt;
 
 | Trường | Giá trị |
 |---|---|
-| **Trạng thái** | Todo |
+| **Trạng thái** | Done |
 | **Phase** | 4 — Scale & performance |
 | **Phụ thuộc** | `SL-4.1` (baseline) · độc lập với `SL-4.2`/`4.3` |
 | **Ước lượng** | M |
@@ -965,7 +967,46 @@ product mà mở lại vẫn thấy giá cũ" nếu routing sai chỗ.
 
 **Kết quả verify** *(điền khi Done)*
 
-**Learning note** *(điền khi Done)*
+Chạy thật trên stack compose **15 container** (Postgres 16 + replica streaming), `bash tools/replica-drill.sh
+--with-load --with-toggle` → **14 PASS / 0 FAIL** (raw `/tmp/replica-drill-1796146589`); `mvn -pl
+packages/service-commons,services/catalog-service,services/order-service -DskipITs verify` **xanh** (commons 107
+test · catalog/order unit + spotless + checkstyle); 2 lần `bash tools/load.sh --scenario read-catalog --vus 50,100`
+(replica ON vs OFF, chạy liền nhau).
+
+| AC | Bằng chứng |
+|---|---|
+| 15 container · replica `pg_is_in_recovery()=t` · insert thấy ≤ 1 s | `docker compose config --services \| wc -l` = **15** · `pg_is_in_recovery=t` · `default_transaction_read_only=on` · insert ở primary → replica thấy sau **246–366 ms** (R1) |
+| Routing **thật** (bằng chứng từ Postgres, không phải từ code) | `log_statement=all` cả 2 node: 30 × `GET /v1/products?q=<unique>` ⇒ **replica 30** query list, **primary 0**; 10 × `POST /v1/products` ⇒ **primary 10 INSERT product**, replica **0 INSERT**; `GET /v1/skus?ids=` ⇒ **primary 1** query, replica **0** (R2) |
+| Lag dưới tải ≥ 100 RPS / 60 s | `read-catalog` 100 VU + `checkout` 10 VU đồng thời (catalog `xact_commit` +1.100 · order +31.672): catalog `lag_bytes` p50/p95/max **704 / 5.344 / 20.720 B**, `replay_delay_ms` **10 / 27 / 887 ms**; order **152 / 5.296 / 39.096 B**, **9 / 28 / 329 ms**. **Ngưỡng chọn: 1.000 ms** (WARN) — p95 máy dev 27 ms ⇒ list/detail an toàn; chỉ max > 1 s mới phải chuyển một màn hình cụ thể về primary (R4) |
+| Read-your-write | update giá → 20 `GET` ngay: **0/20** lần còn giá cũ (giá mới thấy sau **21–39 ms**); `POST /v1/checkout` dùng giá **mới ngay request đầu**, `subtotal` 2 × 175.000 = **350.000,00** (0 lệch) (R3) |
+| `SHOPLAB_READ_REPLICA_ENABLED=false` chạy như cũ | recreate 2 service với cờ false ⇒ `/debug/replication` `enabled=false`, `lag=null`; list/detail/skus **200**; `bash tools/e2e-smoke.sh` **18 PASS**; bật lại ⇒ `enabled=true`, sampler chạy lại (R5a–e) |
+| p99 `read-catalog` không tệ hơn baseline | ON vs OFF **chạy liền nhau**: 50 VU 1.495,6 vs 1.461,0 RPS (p99 **103,1 vs 98,9 ms**); 100 VU **1.614,1 vs 1.444,3 RPS (+11,8 %)** (p99 **216,7 vs 215,7 ms**) ⇒ không tệ hơn. ⚠️ Số tuyệt đối hôm nay ~1/3 báo cáo `SL-4.2` (máy đang chịu thêm replica + backlog seed, load average 8–15/12 thread) ⇒ **chỉ so ON/OFF liền nhau** |
+
+**Learning note**
+
+- **Hai bẫy im lặng, không phải "replica khó"**: (1) script entrypoint chạy bằng **root** (`HOME=/root`) nhưng
+  server drop xuống user `postgres` ⇒ `pg_basebackup` chạy được mà **walreceiver không có password**
+  (`fe_sendauth: no password supplied`), replica vẫn **healthy** (`pg_is_in_recovery()=t`) nhưng **không replay
+  gì** — log chỉ có "waiting for WAL"; (2) `pg_basebackup` mặc định **chờ checkpoint kế tiếp**, primary idle thì
+  "đang basebackup" suốt 5 phút dù cluster vài MB ⇒ `--checkpoint=fast`. Cả hai đều **không** báo lỗi ở chỗ ta
+  nhìn (healthcheck/bước sau) ⇒ đọc log container là bước không bỏ được.
+- **Route phải set TRƯỚC khi transaction mở connection.** `@Transactional(readOnly = true)` giữ connection từ đầu
+  method ⇒ đặt route trong service là **quá muộn** và không có lỗi nào để thấy. Đặt ở controller còn chặn được
+  lời gọi **nội bộ** (saga đọc giá) rơi vào replica.
+- **"GET = read ⇒ replica" sai 2 lần**: `GET /v1/skus?ids=` (chốt giá) và `GET /v1/checkout/{id}` (client gọi
+  ngay sau checkout). Cả hai **cố ý** đọc primary — đây là lý do route khai tường minh, không suy ra từ method.
+- **`log_statement=all` là bằng chứng độc lập** (bộ đếm trong code không thể tự chứng minh connection đi đâu),
+  nhưng phải tách query **list** khỏi query **by-id**: `JpaRepository.save()` với UUID gán sẵn đi nhánh `merge()`
+  ⇒ **1 SELECT by-id mỗi INSERT** (`TD-42`). Gộp chung thì kết luận sai thành "đọc vẫn đi primary" — bài học
+  "đo đúng thứ mình định đo".
+- **Replica cùng máy ⇒ lag ~0 và read-your-write 0/20 lần cũ.** Con số đó **không** chứng minh "màn hình nào cũng
+  an toàn" — nó chỉ nói máy này nhanh. Thứ dùng được khi replica ở máy khác là **ngưỡng 1 s** + WARN, và biết
+  chính xác màn hình nào phải đọc primary.
+- **Tách pool đọc là quyết định, không phải chi tiết**: hết connection ở replica không được kéo đường ghi xuống
+  theo. Cũng vì thế routing bọc **chính** `dataSource` của Boot thay vì dựng pool thứ hai cho primary — nếu không
+  thì `SL-4.5` sẽ đo một con số vô nghĩa.
+- Debt phát sinh: `TD-41` (không auto-fallback khi replica chết — cố ý), `TD-42` (SELECT by-id thừa ở `save()`),
+  `TD-43` (`GET /v1/orders` không read-your-write), `TD-44` (lag tự đếm thay vì metric Phase 6).
 
 ### SL-4.5 — Connection pool: đo điểm gãy (Hikari × pgbouncer)
 
@@ -1505,3 +1546,7 @@ Mục tiêu: các pattern nâng cao, chỉ làm khi đã vững nền.
 | `TD-38` | Harness dùng `grafana/k6:latest` (không pin tag/digest) ⇒ image đổi hành vi giữa 2 lần đo thì số before/after không còn so sánh được (đã dính 1 lần: k6 v2 chuyển số liệu vào `metrics[x].values` làm parser ra toàn 0) | SL-4.1 | Khi pin version cho cả stack (Phase 7) hoặc khi 2 lần chạy cùng điều kiện lệch > 20% không giải thích được | thấp |
 | `TD-39` | Cache catalog **invalidate trong transaction, trước commit**: một request đọc chen giữa có thể cache lại giá trị cũ (đọc bản đã commit trước đó) và nó sống tới hết TTL (≤ 66 s). Xảy ra khi có traffic đọc **đồng thời** với lúc update | SL-4.2 | Khi có ghi product đồng thời với tải đọc lớn (flash sale `SL-4.7`/`4.8`) hoặc khi phát hiện dữ liệu cũ > 1 s: chuyển invalidate sang **sau commit** (`TransactionSynchronization.afterCommit`) hoặc invalidate theo event outbox | trung bình |
 | `TD-40` | Rate limit ở gateway thêm **1 round-trip Redis cho mỗi request** ở cửa vào: đo được **−6,4 % RPS** (4.804 → 4.498) nhưng Δp99 **không kết luận được** (2 lần chạy ra −2,6 ms và +16,4 ms) | SL-4.3 | Lặp `bash tools/rate-limit-drill.sh --with-overhead` **≥ 5 lần** ở trạng thái máy ổn định để tách nhiễu; nếu ΔRPS > 10 % đều đặn ⇒ làm **local pre-check** (xô token trong JVM, chỉ gọi Redis khi gần cạn — chấp nhận hạn mức xấp xỉ) | trung bình |
+| `TD-41` | Read replica **không có failover / auto-fallback**: replica chết ⇒ mọi đường đọc đã route trả 5xx cho tới khi người trực đặt `SHOPLAB_READ_REPLICA_ENABLED=false` và restart (cố ý — fallback im lặng làm phép đo lag vô nghĩa) | SL-4.4 | Khi làm circuit breaker/bulkhead (`SL-5.x`) hoặc khi replica có downtime > 1 lần/tháng: lúc đó mới tự động chuyển route về primary có kiểm soát (half-open + metric) | trung bình |
+| `TD-42` | `POST /v1/products` phát sinh **1 SELECT by-id thừa trên primary** mỗi lần tạo: `JpaRepository.save()` với entity có UUID **gán sẵn** đi nhánh `merge()` ⇒ Hibernate SELECT trước khi INSERT (thấy rõ ở `log_statement=all` khi verify `SL-4.4`: 10 POST ⇒ 10 `select ... from product where id=$1`) | SL-4.4 | Khi write throughput thành nghẽn (đo ở `SL-4.5`/flash sale `SL-4.7`) hoặc khi `pg_stat_statements` xếp `select ... from product where id` vào top theo `calls` | thấp |
+| `TD-43` | `GET /v1/orders` đọc replica ⇒ **không** bảo đảm read-your-write: ngay sau `POST /v1/checkout`, danh sách đơn có thể chưa thấy đơn vừa tạo (bounded by replica lag) | SL-4.4 | Khi có UI/màn hình cần "đơn vừa tạo" xuất hiện ngay: thêm tham số nội bộ `?primary=1` cho endpoint đó, không hạ chuẩn toàn hệ | thấp |
+| `TD-44` | Lag replica đang được **tự đếm** (`LagSamples` + `/debug/replication`) thay vì metric chuẩn: percentile tự viết, cửa sổ 60 mẫu, không scrape được từ ngoài | SL-4.4 | Phase 6 (khi có Prometheus/OpenTelemetry): thay bằng counter/histogram thật + alert theo SLO, giữ endpoint debug làm công cụ drill | thấp |

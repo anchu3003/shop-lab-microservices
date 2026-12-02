@@ -1,5 +1,6 @@
 package com.shoplab.order.order;
 
+import com.shoplab.commons.dataread.ReadRouting;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
@@ -34,9 +35,11 @@ import org.springframework.web.bind.annotation.RestController;
 public class OrderController {
 
   private final OrderService service;
+  private final ReadRouting readRouting;
 
-  public OrderController(OrderService service) {
+  public OrderController(OrderService service, ReadRouting readRouting) {
     this.service = service;
+    this.readRouting = readRouting;
   }
 
   /** Tạo đơn → 201; replay → 200 + {@code Idempotent-Replayed: true}. */
@@ -53,19 +56,25 @@ public class OrderController {
     return builder.body(result.response());
   }
 
-  /** Xem một đơn (chủ sở hữu hoặc admin). */
+  /** Xem một đơn (chủ sở hữu hoặc admin) — đọc từ <b>replica</b> (SL-4.4). */
   @GetMapping("/{id}")
   public OrderResponse get(@PathVariable UUID id, @AuthenticationPrincipal Jwt jwt) {
-    return service.get(id, userId(jwt), isAdmin(jwt));
+    return readRouting.onReplica(() -> service.get(id, userId(jwt), isAdmin(jwt)));
   }
 
-  /** Danh sách đơn (buyer: của mình; admin: tất cả). */
+  /**
+   * Danh sách đơn (buyer: của mình; admin: tất cả) — đọc từ <b>replica</b> (SL-4.4).
+   *
+   * <p>Chấp nhận cũ trong khoảng replica lag: khách vừa tạo đơn có thể mở danh sách mà chưa thấy
+   * đơn đó (vài ms ở máy dev, vài trăm ms khi replica bận). Nhất quán cho <b>quyết định tiền</b>
+   * (checkout) không đi qua đường này — nó đọc primary qua saga.
+   */
   @GetMapping
   public OrderPage list(
       @RequestParam(required = false) String page,
       @RequestParam(required = false) String size,
       @AuthenticationPrincipal Jwt jwt) {
-    return service.list(userId(jwt), isAdmin(jwt), page, size);
+    return readRouting.onReplica(() -> service.list(userId(jwt), isAdmin(jwt), page, size));
   }
 
   /** Xác nhận đã thanh toán: PENDING_PAYMENT → CONFIRMED. */

@@ -455,7 +455,7 @@ tiêu của cả phase, không phải chi tiết triển khai.
 | 11 | Đọc sản phẩm nhiều, DB quá tải | **Cache-aside** + TTL + jitter | catalog | 4 |
 | 12 | Nhiều request cùng miss 1 key hot | **Cache stampede** → single-flight / mutex / early refresh | catalog | 4 |
 | 13 | 1 user/bot spam API | **Rate limit** (token bucket) theo user/IP | gateway | 4 |
-| 14 | DB read quá tải, read:write = 20:1 | **Read replica** + routing read/write | catalog, order | 4 |
+| 14 | DB read quá tải, read:write = 20:1 | **Read replica** (streaming) + routing read/write + đo lag | catalog, order | 4 → ADR-0011 |
 | 15 | Bảng order phình to, query chậm | **Partitioning / sharding** theo `user_id` hoặc thời gian | order | 4 |
 | 16 | Flash sale 500k request/60s | Pre-warm cache + atomic counter + queue + backpressure | promotion, inventory | 4–5 |
 | 17 | 1 dependency chậm → treo cả hệ | **Timeout + circuit breaker + bulkhead** | all | 5 |
@@ -689,10 +689,14 @@ processed_events(event_id, consumer, event_type, processed_at)  -- PK (event_id,
 | `staging` | K8s local (kind / minikube) trong WSL2 | test deploy, canary, HPA |
 | `prod` | K8s local (mô phỏng) | chỉ để học, không phục vụ user thật |
 
-Hạ tầng local (PostgreSQL 16 · Redis 7 · RabbitMQ 4 + management UI · Adminer) dựng bằng `docker compose`
-ở `infra/docker-compose.yml`; init script tạo 7 database per service ở `infra/init/`; reset bằng
-`tools/reset-infra.sh`. Danh sách port, lệnh start/stop/reset và **RAM baseline (~150 MiB khi idle)**
-xem `README.md` → *Cách chạy* (ticket `SL-0.3`).
+Hạ tầng local (PostgreSQL 16 · **PostgreSQL 16 replica** · Redis 7 · RabbitMQ 4 + management UI · Adminer) dựng
+bằng `docker compose` ở `infra/docker-compose.yml`; init script tạo 7 database per service + role streaming
+replication ở `infra/init/`; reset bằng `tools/reset-infra.sh`. Danh sách port, lệnh start/stop/reset và
+**RAM baseline (~150 MiB khi idle)** xem `README.md` → *Cách chạy* (ticket `SL-0.3`).
+
+Replica (`SL-4.4` — ADR-0011) là **streaming replication thật**: `pg_basebackup -R` lần đầu, `hot_standby=on` +
+`default_transaction_read_only=on`, publish ở port **5433** (host) / 5432 (trong network). `catalog-service` và
+`order-service` route đường đọc đã khai báo sang replica, tắt bằng `SHOPLAB_READ_REPLICA_ENABLED=false`.
 
 ### 10.2. Yêu cầu máy dev (cập nhật 2026-11-02 — ADR-0001 + ADR-0002)
 
