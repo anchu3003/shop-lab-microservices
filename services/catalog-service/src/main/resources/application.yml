@@ -75,6 +75,32 @@ shoplab:
   debug-endpoints: ${SHOPLAB_DEBUG_ENDPOINTS:false}
   git-commit: ${SHOPLAB_GIT_COMMIT:unknown}
 
+  # SL-4.4: read replica (ADR-0011). Mặc định TẮT ⇒ service chạy y như trước (mọi đọc về primary);
+  # compose local bật để đo lag/routing. Đây cũng là **công tắc sự cố**: replica hỏng thì đặt
+  # SHOPLAB_READ_REPLICA_ENABLED=false rồi restart, không phải sửa code.
+  #
+  # Vì sao URL là biến riêng (không tách từ spring.datasource.url): host/port khác (replica), còn
+  # tên DB/user trùng vì role + database được replicate nguyên bản.
+  datasource:
+    read:
+      enabled: ${SHOPLAB_READ_REPLICA_ENABLED:false}
+      url: jdbc:postgresql://${POSTGRES_REPLICA_HOST:localhost}:${POSTGRES_REPLICA_PORT:5433}/${POSTGRES_DB_CATALOG:catalog}
+      username: ${POSTGRES_USER:shoplab}
+      password: ${POSTGRES_PASSWORD:}
+      pool:
+        # Pool đọc tách khỏi pool ghi: hết connection ở replica chỉ làm chậm đường đọc, không được
+        # kéo đường ghi xuống theo.
+        maximum-pool-size: ${DB_REPLICA_POOL_MAX_SIZE:5}
+        minimum-idle: 1
+        connection-timeout-ms: 3000
+        # -1 = không chết lúc khởi động khi replica chưa basebackup xong (compose up song song).
+        initialization-fail-timeout-ms: -1
+        name: catalog-replica-pool
+      # Lag đo bằng thời gian replay (người dùng cảm nhận); vượt ngưỡng ⇒ log WARN (rate-limit 5 s).
+      lag-warn-threshold: ${SHOPLAB_REPLICA_LAG_WARN:1s}
+      lag-sample-interval: ${SHOPLAB_REPLICA_LAG_SAMPLE_INTERVAL:1s}
+      lag-window-samples: ${SHOPLAB_REPLICA_LAG_WINDOW:60}
+
   jwt:
     # Catalog là RESOURCE SERVER: không giữ private key, chỉ tải public key qua JWKS của
     # identity-service. Nhờ vậy xoay khoá ở identity không phải deploy lại catalog.

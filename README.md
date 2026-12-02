@@ -268,6 +268,7 @@ bash tools/reset-infra.sh
 | Port | Service | Dùng để |
 |---|---|---|
 | `5432` | PostgreSQL 16 | 1 instance, 7 database (database per service) |
+| `5433` | PostgreSQL 16 **replica** | read replica streaming (`SL-4.4` — ADR-0011); tắt routing bằng `SHOPLAB_READ_REPLICA_ENABLED=false` |
 | `6379` | Redis 7 | cache / lock / rate limit |
 | `5672` | RabbitMQ 4 | AMQP — producer/consumer |
 | `15672` | RabbitMQ management | UI: http://localhost:15672 (`shoplab` / password trong `.env`) |

@@ -69,6 +69,26 @@ shoplab:
   debug-endpoints: ${SHOPLAB_DEBUG_ENDPOINTS:false}
   git-commit: ${SHOPLAB_GIT_COMMIT:unknown}
 
+  # SL-4.4: read replica (ADR-0011) cho đường đọc đơn hàng. Mặc định TẮT ⇒ chạy như trước.
+  # Lưu ý: `GET /v1/checkout/{orderId}` (trạng thái saga) **không** đi replica — nó là read-your-write
+  # ngay sau checkout; xem javadoc CheckoutController.
+  datasource:
+    read:
+      enabled: ${SHOPLAB_READ_REPLICA_ENABLED:false}
+      url: jdbc:postgresql://${POSTGRES_REPLICA_HOST:localhost}:${POSTGRES_REPLICA_PORT:5433}/${POSTGRES_DB_ORDER:order}
+      username: ${POSTGRES_USER:shoplab}
+      password: ${POSTGRES_PASSWORD:}
+      pool:
+        maximum-pool-size: ${DB_REPLICA_POOL_MAX_SIZE:5}
+        minimum-idle: 1
+        connection-timeout-ms: 3000
+        # -1 = không chết lúc khởi động khi replica chưa basebackup xong.
+        initialization-fail-timeout-ms: -1
+        name: order-replica-pool
+      lag-warn-threshold: ${SHOPLAB_REPLICA_LAG_WARN:1s}
+      lag-sample-interval: ${SHOPLAB_REPLICA_LAG_SAMPLE_INTERVAL:1s}
+      lag-window-samples: ${SHOPLAB_REPLICA_LAG_WINDOW:60}
+
   # SL-3.3: outbox relay — trễ tối đa ~interval cho email/index là đánh đổi có chủ ý (ADR-0007 D4).
   # `claim-timeout` phải LỚN HƠN thời gian publish tối đa (confirm timeout 5 s) để relay khác không
   # lấy lại row đang được gửi.

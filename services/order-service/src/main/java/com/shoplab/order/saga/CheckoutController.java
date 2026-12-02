@@ -61,7 +61,14 @@ public class CheckoutController {
     return builder.body(result.response());
   }
 
-  /** Trạng thái saga của một đơn (chủ sở hữu hoặc admin; người khác nhận 404). */
+  /**
+   * Trạng thái saga của một đơn (chủ sở hữu hoặc admin; người khác nhận 404).
+   *
+   * <p><b>SL-4.4 — cố ý KHÔNG đọc replica</b>, dù đây là {@code GET}. Client gọi endpoint này ngay
+   * sau {@code POST /v1/checkout} để hiện tiến trình; đọc replica lúc đó có thể **chưa thấy** saga
+   * vừa tạo ⇒ 404 cho một đơn vừa tạo xong. Đây đúng là cái bẫy "GET = read ⇒ replica": cùng lý do
+   * với {@code GET /v1/skus?ids=} (dùng để chốt giá) phải đọc primary.
+   */
   @GetMapping("/{orderId}")
   public SagaStatusResponse status(@PathVariable UUID orderId, @AuthenticationPrincipal Jwt jwt) {
     return service.status(orderId, UUID.fromString(jwt.getSubject()), isAdmin(jwt));

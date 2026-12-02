@@ -1,4 +1,5 @@
 com.shoplab.commons.ShoplabCommonsAutoConfiguration
+com.shoplab.commons.dataread.ReadRoutingAutoConfiguration
 com.shoplab.commons.events.EventAutoConfiguration
 com.shoplab.commons.events.EventTopologyAutoConfiguration
 com.shoplab.commons.openapi.OpenApiAutoConfiguration

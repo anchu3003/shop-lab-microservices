@@ -1,5 +1,6 @@
 package com.shoplab.catalog.category;
 
+import com.shoplab.commons.dataread.ReadRouting;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
@@ -25,9 +26,11 @@ import org.springframework.web.bind.annotation.RestController;
 public class CategoryController {
 
   private final CategoryService service;
+  private final ReadRouting readRouting;
 
-  public CategoryController(CategoryService service) {
+  public CategoryController(CategoryService service, ReadRouting readRouting) {
     this.service = service;
+    this.readRouting = readRouting;
   }
 
   /** Tạo category (seller/admin) → 201 + {@code Location}. */
@@ -40,9 +43,9 @@ public class CategoryController {
     return ResponseEntity.created(URI.create("/v1/categories/" + created.id())).body(created);
   }
 
-  /** Danh sách category (public). */
+  /** Danh sách category (public) — đọc từ <b>replica</b> (SL-4.4). */
   @GetMapping
   public List<CategoryResponse> list() {
-    return service.findAll();
+    return readRouting.onReplica(service::findAll);
   }
 }

@@ -56,7 +56,14 @@ compose() {
 }
 
 # Container mong đợi có mặt (khớp `container_name` trong compose file).
-containers=(shoplab-postgres shoplab-redis shoplab-rabbitmq shoplab-adminer)
+# SL-4.4: `shoplab-postgres-replica` — replica cần basebackup lần đầu nên phải chờ nó healthy.
+containers=(
+  shoplab-postgres
+  shoplab-postgres-replica
+  shoplab-redis
+  shoplab-rabbitmq
+  shoplab-adminer
+)
 
 wait_healthy() {
   local timeout="${1:-180}" elapsed=0 status all_ok

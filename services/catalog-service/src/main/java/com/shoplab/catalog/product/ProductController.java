@@ -1,6 +1,7 @@
 package com.shoplab.catalog.product;
 
 import com.shoplab.catalog.web.PageResponse;
+import com.shoplab.commons.dataread.ReadRouting;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
@@ -30,13 +31,15 @@ import org.springframework.web.bind.annotation.RestController;
 public class ProductController {
 
   private final ProductService service;
+  private final ReadRouting readRouting;
 
-  public ProductController(ProductService service) {
+  public ProductController(ProductService service, ReadRouting readRouting) {
     this.service = service;
+    this.readRouting = readRouting;
   }
 
   /**
-   * List sản phẩm có filter + phân trang + sort (public).
+   * List sản phẩm có filter + phân trang + sort (public) — đọc từ <b>replica</b> (SL-4.4).
    *
    * <p>Tham số để dạng {@code String} rồi parse ở {@link ProductQuery}: Spring tự trả 400 với thông
    * báo HTML-ish khi bind sai kiểu, còn ở đây ta trả {@code ApiError} thống nhất.
@@ -48,7 +51,8 @@ public class ProductController {
       @RequestParam(required = false) String categoryId,
       @RequestParam(required = false) String q,
       @RequestParam(required = false) String sort) {
-    return service.search(ProductQuery.parse(page, size, categoryId, q, sort));
+    ProductQuery query = ProductQuery.parse(page, size, categoryId, q, sort);
+    return readRouting.onReplica(() -> service.search(query));
   }
 
   /** Tạo product (seller/admin) → 201 + {@code Location}. */
@@ -60,10 +64,10 @@ public class ProductController {
     return ResponseEntity.created(URI.create("/v1/products/" + created.id())).body(created);
   }
 
-  /** Chi tiết product kèm SKU (public). */
+  /** Chi tiết product kèm SKU (public) — đọc từ <b>replica</b> (SL-4.4). */
   @GetMapping("/{id}")
   public ProductDetailResponse get(@PathVariable UUID id) {
-    return service.findDetail(id);
+    return readRouting.onReplica(() -> service.findDetail(id));
   }
 
   /** Sửa product (seller/admin) — thay toàn bộ field sửa được. */
