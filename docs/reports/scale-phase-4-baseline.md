@@ -168,7 +168,10 @@ Cách đo: probe riêng 1 bậc đúng bằng bậc vỡ (200 VU catalog / 100 V
 - Baseline **không** đo: GC log/JVM heap, network retransmit, hoặc p99 của từng **service** phía sau
   gateway (chỉ có p99 theo **endpoint**, đo ở client). Muốn chỉ đúng service nào chậm trong saga thì
   cần trace (Phase 6) — hiện chỉ suy được từ CPU + cấu trúc gọi.
-- Nợ kỹ thuật phát sinh: xem `TD-37`, `TD-38` trong `Backlog.md` §7.
+- Nợ kỹ thuật phát sinh: xem `TD-37`, `TD-38`, `TD-45`, `TD-46` trong `Backlog.md` §7.
+- **pgbouncer chưa có HA/failover/health-based routing** — nếu bật thành mặc định (khi có nhiều instance
+  service chạm `max_connections`) thì phải giải quyết trước, không thì pooler thành **điểm chết duy nhất**
+  của mọi service dùng nó.
 
 ## 8. Chạy lại (2 lệnh + 3 lệnh)
 
@@ -227,3 +230,96 @@ PASS [3] D3 invalidation: detail 16 ms · list 29 ms (≤ 1000)
 PASS [4] D4 fail-open: 4 endpoint catalog vẫn 200 khi Redis chết
 PASS [5] D4b Redis bật lại: cache tự hoạt động lại (hit=1)
 ```
+
+## 10. `SL-4.5` — connection pool: Hikari × pgbouncer
+
+**Câu hỏi**: pool bao nhiêu thì *hàng đợi xin connection* bắt đầu ăn vào p99 — và pgbouncer có cứu được không?
+
+**Cách đo** (`bash tools/pool-drill.sh --with-pgbouncer …`, raw `/tmp/pool-drill-1796223319` + `/tmp/pool-final`):
+
+- Cùng seed (`1.000 product · 2.000 SKU · 200 buyer`), cùng client k6; mỗi lượt **hold 45 s** (+5 s ramp).
+- Rate limit gateway **TẮT** (k6 đi từ 1 IP ⇒ xô IP sẽ chặn chính phép đo — bài học `SL-4.3`).
+- **Restock trước MỖI lượt checkout**: mỗi đơn trừ tồn kho thật, và `reserved` chỉ giảm khi commit/sweeper
+  expire (payment window 15 m). Không reset thì lượt sau trả `409 không đủ hàng` và `err 98 %` — **artifact của
+  phép đo**, không phải hệ hỏng (đã gặp thật).
+- Sample `pg_stat_activity` mỗi 2 s (total / active / idle-in-tx / lock-wait) + CPU container Postgres.
+
+### 10.1. Ma trận Hikari (pool ghi = pool đọc = P)
+
+| pool | scenario | VU | RPS | p50 | p95 | p99 | conn max | active max | pg CPU max |
+|---|---|---|---|---|---|---|---|---|---|
+| 10 | read-catalog | 100 | 4.515 | 15,8 | 53,9 | **106,7** | 38 | 2 | 3 % |
+| 10 | read-catalog | 200 | 5.558 | 23,5 | 99,4 | **144,9** | 38 | 2 | 10 % |
+| 10 | checkout | 20 | 234,7 | 77,8 | 106,6 | **126,4** | 47 | 18 | 203 % |
+| 10 | checkout | 40 | 263,4 | 142,2 | 205,5 | **249,4** | 48 | 16 | 215 % |
+| 20 | read-catalog | 100 | **6.138** | 12,9 | 33,6 | **54,9** | 47 | 3 | 44 % |
+| 20 | read-catalog | 200 | 6.571 | 22,1 | 75,0 | **107,7** | 47 | 3 | 15 % |
+| 20 | checkout | 20 | 264,5 | 67,7 | 98,6 | **118,9** | 68 | 21 | 260 % |
+| 20 | checkout | 40 | 288,1 | 126,2 | 187,7 | **249,7** | 68 | 30 | 276 % |
+| 50 | read-catalog | 100 | 5.210 | 13,7 | 45,8 | 79,3 | 48 | 3 | 38 % |
+| 50 | read-catalog | 200 | 5.990 | 26,6 | 74,4 | 103,6 | 53 | 2 | 17 % |
+| 50 | checkout | 20 | 236,4 | 74,7 | 113,4 | 140,6 | 75 | 21 | 233 % |
+| 50 | checkout | 40 | 297,3 | 123,8 | 171,3 | **225,9** | **94** | 39 | 303 % |
+
+**Đọc bảng này đúng cách**: p99 read ở `pool 10` (106,7 ms) không phải vì **pool ghi** — đường đọc đi
+**replica** (`SL-4.4`) và trong phép đo này pool replica cũng = 10. Muốn tách bạch thì xem §10.2 (quét riêng
+pool replica, pool ghi cố định 5).
+
+### 10.2. Quét riêng pool **replica** (pool ghi cố định 5) — đây là phát hiện chính
+
+| replica pool | VU | RPS | p99 | ghi chú |
+|---|---|---|---|---|
+| **5** (default cũ từ `SL-4.4`) | 100 | 4.937 | **94,0 ms** | p99 gấp **1,9×** so với 20 |
+| **5** | 200 | 5.639 | **148,1 ms** | sát NFR 150 ms |
+| **20** | 100 | **6.211** | **50,8 ms** | −46 % p99, +26 % RPS |
+| **20** | 200 | **7.082** | **97,5 ms** | |
+| 50 | 100 | 6.436 | 54,3 ms | không tốt hơn 20 |
+| 50 | 200 | 7.079 | 87,0 ms | trong nhiễu của 20 |
+
+⇒ **Pool 5 là nút cổ chai thật của đường đọc** (hàng đợi xin connection: `active` chỉ 2 nhưng p99 gấp đôi ⇒
+request xếp hàng ở Hikari, không phải ở DB). **20 là mức đủ** (50 không thêm gì).
+
+### 10.3. pgbouncer (transaction mode, server pool 5) vs Hikari pool 20 — cùng tải
+
+| scenario | Hikari 20 (trực tiếp) | qua pgbouncer | nhận xét |
+|---|---|---|---|
+| read-catalog 100 VU | 6.138 · p99 54,9 · **conn 47** | 5.137 · p99 97,4 · **conn 29** | p99 kém hơn (nhiễu +1 hop), connection **−38 %** |
+| read-catalog 200 VU | 6.571 · p99 107,7 · conn 47 | **6.854** · p99 100,0 · conn 25 | tương đương, conn **−47 %** |
+| checkout 20 VU | **264,5** · p99 **118,9** | 137,4 · p99 **190,4** | **RPS −48 %, p99 +60 %** |
+| checkout 40 VU | **288,1** · p99 **249,7** | 148,3 · p99 **368,4** | **RPS −49 %, p99 +48 %** |
+
+- **Vì sao ghi chậm đi một nửa**: pgbouncer chỉ giữ **5 connection/server** (`db order conn max = 5`),
+  trong khi 20 client connection của Hikari cùng dồn transaction ghi vào 5 backend ⇒ xếp hàng ở pooler.
+  Bằng chứng phụ ở replica: `pg_stat_activity` trên replica thấy **đúng 5** session từ IP của
+  `pgbouncer-replica` trong khi catalog giữ 20 client connection — multiplexing có thật.
+- **Kết luận về pooler**: pgbouncer mua **số connection**, không mua p99. Nó chỉ đáng khi **Σ pool các
+  service/instance** tiến gần `max_connections` (vd nhiều JVM/container, autoscaling) — và khi đó server
+  pool phải **≥ nhu cầu thật của workload ghi**, không thì chính nó thành nút cổ chai.
+
+### 10.4. Pool tối thiểu (AC) + khuyến nghị cấu hình
+
+- **Pool ghi tối thiểu**: `10` — p99 checkout 40 VU: pool 10 = **249,4 ms** vs pool 50 = **225,9 ms** (chênh 10,4 %,
+  ngay ranh giới ngưỡng 10 %); RPS 263 vs 297 (+13 % khi lên 50 nhưng `conn max` **94/100**). Nghẽn ở 200–300 %
+  CPU Postgres ⇒ **không phải nghẽn pool**.
+- **Pool đọc tối thiểu**: **`20`** — p99 50,8 ms (100 VU) / 97,5 ms (200 VU), tốt hơn hẳn 5 và ngang 50.
+- **`pool = 50` không nên dùng**: chỉ +0…13 % RPS trong nhiễu, nhưng Σ connection chạm **94/100** — đổi "nghẽn
+  pool" thành "`too many clients`" đúng như cảnh báo trong ticket.
+- **Σ connection vs `max_connections=100`** (sau thay đổi): primary ≈ **42** (catalog 5 · order 6 · inventory/promotion/
+  payment 6 · identity 5 · notification/search 4) · replica ≈ **40** (catalog 20 + order 20). Còn dư địa, nhưng
+  **đừng** nâng pool ghi lên 50: 5 service × 50 = vượt 100 ngay.
+- **Đã đổi default**: `DB_REPLICA_POOL_MAX_SIZE` **5 → 20** (`application.yml` của catalog/order + compose +
+  `.env.example`) vì có bằng chứng định lượng; **giữ nguyên** pool ghi 5/6 (không có bằng chứng đủ mạnh để
+  nới, và 10 chỉ hơn trong nhiễu).
+- **pgbouncer**: giữ ở dạng **profile opt-in** (`--profile pgbouncer`), không bật mặc định. Nếu dùng: server pool
+  ≥ 20 cho workload ghi + URL có `prepareThreshold=0`.
+
+### 10.5. Bẫy đã kiểm chứng
+
+- **`prepareThreshold=0`**: với pgbouncer **1.26.1** ở đây, 300 request song song (mỗi request 1 query DB, `q`
+  unique để cache luôn miss) vẫn **200 OK**, log **0** dòng `already exists` ⇒ bẫy trong ticket là thật với pooler
+  **< 1.21**, còn bản mới đã tự xử lý. Vẫn giữ `prepareThreshold=0` trong `infra/docker-compose.pgbouncer.yml`:
+  nó vô hại và bảo đảm không phụ thuộc phiên bản pooler.
+- **Env chỉ vào container khi được KHAI BÁO**: `SPRING_DATASOURCE_URL=… docker compose up` **không** có tác dụng
+  nếu compose không khai biến đó (lần chạy đầu "qua pgbouncer" thực chất vẫn nối thẳng Postgres — số ra giống
+  hệt Hikari). Đã tách `infra/docker-compose.pgbouncer.yml` để việc override là tường minh.
+- **Đo tải ghi phải reset dữ liệu**: `reserved` chạm trần ⇒ 409 hàng loạt (xem đầu §10).

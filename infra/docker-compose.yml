@@ -119,6 +119,86 @@ services:
       - shoplab-net
 
   # ---------------------------------------------------------------------------
+  # pgbouncer — connection pooler (SL-4.5). **Profile `pgbouncer`** ⇒ `up -d` mặc định KHÔNG dựng.
+  #
+  # Vì sao opt-in: câu hỏi của `SL-4.5` là "pooler có cứu được không" — trả lời bằng số, không đổi
+  # kiến trúc kết nối của hệ (vẫn JDBC/Hikari ở service). Cắm pooler thành mặc định là quyết định
+  # của phase khác, cần failover/PgBouncer HA đi kèm.
+  #
+  # `pool_mode=transaction`: connection của server chỉ giữ trong 1 transaction ⇒ nhiều client dùng
+  # chung ít connection thật. Đây là mode hấp dẫn nhất và cũng là mode có bẫy prepared statement
+  # của JDBC (phải `prepareThreshold=0`, xem tools/pool-drill.sh).
+  #
+  # Image pin **digest** (không dùng `latest`): cùng lý do `TD-38` — số đo before/after chỉ so được
+  # khi image không đổi giữa 2 lần chạy.
+  # ---------------------------------------------------------------------------
+  pgbouncer:
+    image: edoburu/pgbouncer@sha256:8638aa563607256d3c7440437534195f1066a92b68015d89ae9d6b935b444a6d
+    profiles: ["pgbouncer"]
+    container_name: shoplab-pgbouncer
+    restart: "no"
+    environment:
+      # Danh sách DB service-forward qua pooler. Một dòng, phân tách bằng dấu phẩy (entrypoint của
+      # image tự tách và sinh `[databases]`); KHÔNG có khoảng trắng — URL có space sẽ hỏng khi parse.
+      # Password phải URL-encode nếu chứa ký tự đặc biệt.
+      DATABASE_URLS: postgresql://${POSTGRES_USER:-shoplab}:${POSTGRES_PASSWORD}@postgres:5432/identity,postgresql://${POSTGRES_USER:-shoplab}:${POSTGRES_PASSWORD}@postgres:5432/catalog,postgresql://${POSTGRES_USER:-shoplab}:${POSTGRES_PASSWORD}@postgres:5432/inventory,postgresql://${POSTGRES_USER:-shoplab}:${POSTGRES_PASSWORD}@postgres:5432/promotion,postgresql://${POSTGRES_USER:-shoplab}:${POSTGRES_PASSWORD}@postgres:5432/order,postgresql://${POSTGRES_USER:-shoplab}:${POSTGRES_PASSWORD}@postgres:5432/payment,postgresql://${POSTGRES_USER:-shoplab}:${POSTGRES_PASSWORD}@postgres:5432/notification,postgresql://${POSTGRES_USER:-shoplab}:${POSTGRES_PASSWORD}@postgres:5432/search
+      POSTGRES_USER: ${POSTGRES_USER:-shoplab}
+      AUTH_TYPE: scram-sha-256
+      POOL_MODE: transaction
+      DEFAULT_POOL_SIZE: ${PGBOUNCER_DEFAULT_POOL_SIZE:-5}
+      MAX_CLIENT_CONN: ${PGBOUNCER_MAX_CLIENT_CONN:-500}
+      LISTEN_PORT: 6432
+      # JDBC gửi `extra_float_digits` (và một số driver gửi `options`) lúc bắt tay ⇒ pgbouncer phải
+      # bỏ qua thay vì từ chối connection. Thiếu dòng này: service không kết nối được, lỗi rất khó
+      # đoán vì nó xảy ra ở tầng protocol.
+      IGNORE_STARTUP_PARAMETERS: extra_float_digits,options
+    ports:
+      - "${PGBOUNCER_PORT:-6432}:6432"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -q -h 127.0.0.1 -p 6432 -U \"$$POSTGRES_USER\""]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    networks:
+      - shoplab-net
+
+  # ---------------------------------------------------------------------------
+  # pgbouncer cho REPLICA (SL-4.5): sau `SL-4.2`/`SL-4.4` phần lớn đường đọc đi replica, nên muốn
+  # biết pooler có tác dụng với read path thì phải đặt pooler trước **replica**, không phải primary.
+  # ---------------------------------------------------------------------------
+  pgbouncer-replica:
+    image: edoburu/pgbouncer@sha256:8638aa563607256d3c7440437534195f1066a92b68015d89ae9d6b935b444a6d
+    profiles: ["pgbouncer"]
+    container_name: shoplab-pgbouncer-replica
+    restart: "no"
+    environment:
+      DATABASE_URLS: postgresql://${POSTGRES_USER:-shoplab}:${POSTGRES_PASSWORD}@postgres-replica:5432/catalog,postgresql://${POSTGRES_USER:-shoplab}:${POSTGRES_PASSWORD}@postgres-replica:5432/order
+      POSTGRES_USER: ${POSTGRES_USER:-shoplab}
+      AUTH_TYPE: scram-sha-256
+      POOL_MODE: transaction
+      DEFAULT_POOL_SIZE: ${PGBOUNCER_DEFAULT_POOL_SIZE:-5}
+      MAX_CLIENT_CONN: ${PGBOUNCER_MAX_CLIENT_CONN:-500}
+      LISTEN_PORT: 6432
+      IGNORE_STARTUP_PARAMETERS: extra_float_digits,options
+    ports:
+      - "${PGBOUNCER_REPLICA_PORT:-6433}:6432"
+    depends_on:
+      postgres-replica:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -q -h 127.0.0.1 -p 6432 -U \"$$POSTGRES_USER\""]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    networks:
+      - shoplab-net
+
+  # ---------------------------------------------------------------------------
   # Redis — cache / lock / rate limit (Phase 4+)
   # Có requirepass: `redis-cli ping` trần sẽ báo NOAUTH, phải `-a $REDIS_PASSWORD`.
   # ---------------------------------------------------------------------------
@@ -327,6 +407,9 @@ services:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: 5432
       POSTGRES_DB_CATALOG: ${POSTGRES_DB_CATALOG:-catalog}
+      # SL-4.5: trần connection của pool ghi (default = default trong application.yml, 5). Đổi số này
+      # chỉ để ĐO bằng tools/pool-drill.sh hoặc khi vận hành cần nới — không phải núm vặn thường ngày.
+      DB_POOL_MAX_SIZE: ${DB_POOL_MAX_SIZE:-5}
       POSTGRES_USER: ${POSTGRES_USER:-shoplab}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD chưa set — cp .env.example .env rồi chạy lại}
       # SL-1.15: seed dev CHỈ nạp khi chạy qua compose local. Image tự nó mặc định KHÔNG seed
@@ -359,7 +442,7 @@ services:
       SHOPLAB_READ_REPLICA_ENABLED: ${SHOPLAB_READ_REPLICA_ENABLED:-true}
       POSTGRES_REPLICA_HOST: postgres-replica
       POSTGRES_REPLICA_PORT: 5432
-      DB_REPLICA_POOL_MAX_SIZE: ${DB_REPLICA_POOL_MAX_SIZE:-5}
+      DB_REPLICA_POOL_MAX_SIZE: ${DB_REPLICA_POOL_MAX_SIZE:-20}
       SHOPLAB_REPLICA_LAG_WARN: ${SHOPLAB_REPLICA_LAG_WARN:-1s}
       SHOPLAB_REPLICA_LAG_SAMPLE_INTERVAL: ${SHOPLAB_REPLICA_LAG_SAMPLE_INTERVAL:-1s}
       SHOPLAB_REPLICA_LAG_WINDOW: ${SHOPLAB_REPLICA_LAG_WINDOW:-60}
@@ -512,6 +595,8 @@ services:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: 5432
       POSTGRES_DB_ORDER: ${POSTGRES_DB_ORDER:-order}
+      # SL-4.5: trần connection của pool ghi (default = default trong application.yml, 6).
+      DB_POOL_MAX_SIZE: ${DB_POOL_MAX_SIZE:-6}
       POSTGRES_USER: ${POSTGRES_USER:-shoplab}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD chưa set — cp .env.example .env rồi chạy lại}
       IDENTITY_JWKS_URI: ${IDENTITY_JWKS_URI:-http://identity-service:8081/.well-known/jwks.json}
@@ -563,7 +648,7 @@ services:
       SHOPLAB_READ_REPLICA_ENABLED: ${SHOPLAB_READ_REPLICA_ENABLED:-true}
       POSTGRES_REPLICA_HOST: postgres-replica
       POSTGRES_REPLICA_PORT: 5432
-      DB_REPLICA_POOL_MAX_SIZE: ${DB_REPLICA_POOL_MAX_SIZE:-5}
+      DB_REPLICA_POOL_MAX_SIZE: ${DB_REPLICA_POOL_MAX_SIZE:-20}
       SHOPLAB_REPLICA_LAG_WARN: ${SHOPLAB_REPLICA_LAG_WARN:-1s}
       SHOPLAB_REPLICA_LAG_SAMPLE_INTERVAL: ${SHOPLAB_REPLICA_LAG_SAMPLE_INTERVAL:-1s}
       SHOPLAB_REPLICA_LAG_WINDOW: ${SHOPLAB_REPLICA_LAG_WINDOW:-60}

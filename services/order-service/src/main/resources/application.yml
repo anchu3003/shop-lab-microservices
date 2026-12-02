@@ -79,7 +79,8 @@ shoplab:
       username: ${POSTGRES_USER:shoplab}
       password: ${POSTGRES_PASSWORD:}
       pool:
-        maximum-pool-size: ${DB_REPLICA_POOL_MAX_SIZE:5}
+        # SL-4.5: pool đọc = 20 (đo: 5 ⇒ p99 94,0 ms · 20 ⇒ 50,8 ms · 50 ⇒ 54,3 ms ở 100 VU).
+        maximum-pool-size: ${DB_REPLICA_POOL_MAX_SIZE:20}
         minimum-idle: 1
         connection-timeout-ms: 3000
         # -1 = không chết lúc khởi động khi replica chưa basebackup xong.

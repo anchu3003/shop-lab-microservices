@@ -7,7 +7,7 @@
 | | |
 |---|---|
 | **Ticket đang làm** | — |
-| **Ticket tiếp theo** | `SL-4.5` — Connection pool: đo điểm gãy (Hikari × pgbouncer) |
+| **Ticket tiếp theo** | `SL-4.6` — Partition `orders` theo tháng (declarative) + đo p99 list |
 | **Số ticket chi tiết hiện có** | 66 (Phase 0: 8 · Phase 1: 19 · Phase 2: 15 · Phase 3: 12 — đã archive · Phase 4: **13** — đang mở) |
 
 ---
@@ -318,7 +318,7 @@ chặn Phase 4**) · `TD-31` (không có refund) · `TD-33` (`min_price` chưa t
 | 2 | `SL-4.2` | **Cache-aside `catalog`** (TTL + jitter + **single-flight**) — trả phần cache của `TD-22` | M | ✅ Done |
 | 3 | `SL-4.3` | **Rate limit ở gateway** (token bucket Redis + Lua) — trả `TD-21` + phần limit của `TD-22` | M | ✅ Done |
 | 4 | `SL-4.4` | **Read replica** (streaming thật) + routing read/write + đo **replica lag** | M | ✅ Done |
-| 5 | `SL-4.5` | **Connection pool**: đo điểm gãy (Hikari × pgbouncer) | S | Todo |
+| 5 | `SL-4.5` | **Connection pool**: đo điểm gãy (Hikari × pgbouncer) | S | ✅ Done |
 | 6 | `SL-4.6` | **Partition `orders` theo tháng** + pruning + đo p99 list | M | Todo |
 | 7 | `SL-4.7` | **Flash sale (1/2)**: atomic stock counter (Redis Lua) + pre-warm | M | Todo |
 | 8 | `SL-4.8` | **Flash sale (2/2)**: degradation + backpressure + báo cáo spike | M | Todo |
@@ -343,7 +343,9 @@ chặn Phase 4**) · `TD-31` (không có refund) · `TD-33` (`min_price` chưa t
 **Debt phát sinh trong phase**: `TD-37` (load.sh chưa sample CPU từng container) · `TD-38` (k6 image chưa pin) · `TD-39`
 (invalidate trước commit) · `TD-40` (chi phí round-trip Redis của rate limit chưa tách được khỏi nhiễu) · `TD-41`
 (replica không auto-fallback) · `TD-42` (SELECT by-id thừa ở `save()`) · `TD-43` (`GET /v1/orders` không
-read-your-write) · `TD-44` (lag tự đếm — chờ metric Phase 6).
+read-your-write) · `TD-44` (lag tự đếm — chờ metric Phase 6) · `TD-45` (drill chưa sample replica) ·
+`TD-46` (đo tải ghi phải reset `reserved` bằng SQL tay).
+
 **Debt còn mở sau phase (dự kiến)**: `TD-1`, `TD-2`, `TD-5`, `TD-8`–`TD-11`, `TD-13`, `TD-16`–`TD-20`, `TD-26`, `TD-31`–`TD-34` — §7.
 
 ### SL-4.0 — Retention job cho `outbox` · `processed_events` · `notification_logs` (trả `TD-29` + `TD-30`)
@@ -965,7 +967,7 @@ product mà mở lại vẫn thấy giá cũ" nếu routing sai chỗ.
   vào `runbook-phase-4.md` (`SL-4.12`).
 - **Đừng route theo "GET = read"**: `GET /v1/skus?ids=` là GET nhưng dùng cho **quyết định giá** — đúng cái bẫy của pattern này.
 
-**Kết quả verify** *(điền khi Done)*
+**Kết quả verify**
 
 Chạy thật trên stack compose **15 container** (Postgres 16 + replica streaming), `bash tools/replica-drill.sh
 --with-load --with-toggle` → **14 PASS / 0 FAIL** (raw `/tmp/replica-drill-1796146589`); `mvn -pl
@@ -1012,7 +1014,7 @@ test · catalog/order unit + spotless + checkstyle); 2 lần `bash tools/load.sh
 
 | Trường | Giá trị |
 |---|---|
-| **Trạng thái** | Todo |
+| **Trạng thái** | Done |
 | **Phase** | 4 — Scale & performance |
 | **Phụ thuộc** | `SL-4.1` (k6 + baseline) · `SL-4.4` (đo trên cả primary/replica) |
 | **Ước lượng** | S |
@@ -1056,9 +1058,47 @@ Có **bảng số** trả lời: (a) điểm gãy ở mức tải nào với poo
 - Tổng connection = Σ pool các service + replica ⇒ so với `max_connections` trước khi tăng pool, kẻo đổi "nghẽn pool" thành
   "nghẽn `too many clients`".
 
-**Kết quả verify** *(điền khi Done)*
+**Kết quả verify**
 
-**Learning note** *(điền khi Done)*
+Chạy thật trên stack compose (15 container + 2 pgbouncer khi đo), `bash tools/pool-drill.sh --with-pgbouncer` →
+raw `/tmp/pool-drill-1796223319` (P1) + `/tmp/pool-final` (P1b/P2), bảng đầy đủ trong
+`docs/reports/scale-phase-4-baseline.md` **§10**. Không đổi code Java; đổi **default**
+`DB_REPLICA_POOL_MAX_SIZE` 5 → **20** (có bằng chứng) + thêm profile `pgbouncer` +
+`infra/docker-compose.pgbouncer.yml`.
+
+| AC | Bằng chứng |
+|---|---|
+| Bảng 3×2 có p99 + throughput + bậc p99 phình | §10.1 = **12 lượt** (pool 10/20/50 × read 100/200 VU × checkout 20/40 VU), `err 0,00 %` toàn bộ. p99 read: 106,7 → 54,9 → 79,3 ms; checkout 20 VU: 126,4 → 118,9 → 140,6 ms. Nghẽn thật của checkout: **CPU Postgres 200–300 %**, `lock-wait = 0` |
+| Pool tối thiểu (p99 ≤ baseline + 10 %) | **Ghi: 10** — p99 249,4 ms vs pool 50 = 225,9 ms (chênh **10,4 %**, ngay ranh giới) · **Đọc: 20** — §10.2: p99 **50,8 ms** vs pool 50 = 54,3 ms (và gấp **1,9×** nếu để 5: 94,0 ms) |
+| Số của pgbouncer ở cùng tải, pool nhỏ | §10.3 (server pool 5): read 200 VU **6.854 vs 6.571 RPS** nhưng connection **25 vs 47 (−47 %)**; checkout **137 vs 264 RPS**, p99 **190,4 vs 118,9 ms** ⇒ **cứu connection, hại đường ghi**. Replica chỉ thấy **đúng 5** session từ IP pgbouncer-replica |
+| Khuyến nghị vào `.env.example`/README | `.env.example` mục `SL-4.5` (`DB_REPLICA_POOL_MAX_SIZE=20` + lý do + cảnh báo pool 50 vượt `max_connections` + cách bật pgbouncer) · `README.md` thêm port `6432/6433` |
+| Không regress | `bash tools/e2e-checkout.sh` **27 PASS / 0 FAIL** · `bash tools/e2e-async.sh` **48 PASS / 0 FAIL** với cấu hình mới |
+
+**Learning note**
+
+- **`reserved` bẫy phép đo, không phải pool.** Checkout trừ tồn kho thật; `reserved` chỉ giảm khi order commit
+  hoặc sweeper expire (payment window 15 phút). 3 phút đo đủ để chạm trần 1.000/SKU ⇒ **409 "không đủ hàng"
+  hàng loạt, err 98 %** — trông y như "hệ sập". Phải đọc **response body** trước khi kết luận, và phải reset
+  fixture (stock + `reserved`) trước mỗi lượt đo ghi (`TD-46`).
+- **`RUN_ID` của k6 phải duy nhất mỗi lượt**: `Idempotency-Key = <RUN_ID>-<vu>-<iter>` ⇒ trùng RUN_ID thì lượt
+  sau **replay 200** thay vì tạo đơn ⇒ "error 88 %" giả. Cùng họ với bài học `SL-4.3`: *số đo sai thường do
+  harness, không do hệ*.
+- **Env chỉ vào container khi compose KHAI BÁO.** `SPRING_DATASOURCE_URL=… docker compose up` không có tác dụng
+  nếu compose không khai biến ⇒ lần chạy "qua pgbouncer" đầu tiên thực chất vẫn nối thẳng Postgres (số giống hệt
+  Hikari). Đã tách `infra/docker-compose.pgbouncer.yml` để việc override là tường minh. (Cùng bẫy với
+  `DB_POOL_MAX_SIZE` lúc đầu — phải khai trong compose mới đo được.)
+- **"Pool" không phải một khái niệm, mà hai**: pool **ghi** 10–50 gần như không đổi p99/RPS (nghẽn là CPU
+  Postgres 200–300 %) nhưng pool **đọc** 5 là nghẽn thật (p99 94 → 51 ms khi lên 20, dù `active` trên primary
+  chỉ 2 — request xếp hàng **trong Hikari**, không phải trong DB). Cùng tên gọi, kết luận ngược nhau ⇒ phải đo
+  riêng từng đường.
+- **pgbouncer mua connection, không mua p99**: −40…−47 % connection ở read path, nhưng server pool 5 làm
+  **ghi chậm một nửa** (264 → 137 RPS) vì 20 client dồn vào 5 backend. Muốn dùng thật thì server pool phải ≥
+  nhu cầu của workload ghi, và **phải có HA** — không thì pooler thành điểm chết duy nhất.
+- **Bẫy prepared statement của ticket chỉ đúng với pooler cũ**: pgbouncer **1.26.1** + 300 request song song
+  (mỗi request 1 query DB, `q` unique để cache luôn miss) → **200 OK, 0 dòng `already exists`**. Vẫn giữ
+  `prepareThreshold=0` trong file override: vô hại, và không phụ thuộc phiên bản pooler của môi trường khác.
+- **`pool=50` là bẫy `max_connections`**: Σ connection đo được **94/100** mà chỉ +0…13 % RPS (trong nhiễu) ⇒
+  đúng cảnh báo trong ticket: đổi "nghẽn pool" thành "too many clients".
 
 ### SL-4.6 — Partition `orders` theo tháng (declarative) + đo p99 list
 
@@ -1550,3 +1590,5 @@ Mục tiêu: các pattern nâng cao, chỉ làm khi đã vững nền.
 | `TD-42` | `POST /v1/products` phát sinh **1 SELECT by-id thừa trên primary** mỗi lần tạo: `JpaRepository.save()` với entity có UUID **gán sẵn** đi nhánh `merge()` ⇒ Hibernate SELECT trước khi INSERT (thấy rõ ở `log_statement=all` khi verify `SL-4.4`: 10 POST ⇒ 10 `select ... from product where id=$1`) | SL-4.4 | Khi write throughput thành nghẽn (đo ở `SL-4.5`/flash sale `SL-4.7`) hoặc khi `pg_stat_statements` xếp `select ... from product where id` vào top theo `calls` | thấp |
 | `TD-43` | `GET /v1/orders` đọc replica ⇒ **không** bảo đảm read-your-write: ngay sau `POST /v1/checkout`, danh sách đơn có thể chưa thấy đơn vừa tạo (bounded by replica lag) | SL-4.4 | Khi có UI/màn hình cần "đơn vừa tạo" xuất hiện ngay: thêm tham số nội bộ `?primary=1` cho endpoint đó, không hạ chuẩn toàn hệ | thấp |
 | `TD-44` | Lag replica đang được **tự đếm** (`LagSamples` + `/debug/replication`) thay vì metric chuẩn: percentile tự viết, cửa sổ 60 mẫu, không scrape được từ ngoài | SL-4.4 | Phase 6 (khi có Prometheus/OpenTelemetry): thay bằng counter/histogram thật + alert theo SLO, giữ endpoint debug làm công cụ drill | thấp |
+| `TD-45` | `tools/pool-drill.sh` chỉ sample `pg_stat_activity` trên **primary**; trạng thái pool **đọc** (replica) phải suy ra từ p99 + cấu hình, không thấy trực tiếp "active chạm trần" trên replica | SL-4.5 | Lần tới cần chứng minh nghẽn pool ở đường đọc bằng `active` (vd khi thêm replica thứ 2 hoặc đổi pooler): thêm sample trên `shoplab-postgres-replica` (cùng khuôn `pg()` với container khác) | thấp |
+| `TD-46` | Đo tải **ghi** phải reset `stock.reserved` bằng SQL tay (`tools/pool-drill.sh` hàm `restock`) vì không có API/route reset `reserved`; ai chạy k6 checkout mà quên là nhận `err 98 %` giả (409 hết hàng) | SL-4.5 | Khi có thêm kịch bản tải ghi (flash sale `SL-4.7`/`4.8`) hoặc khi test tải ghi vào CI: tách `tools/load/reset-fixture.sh` (stock + reservation + cart) để mọi harness gọi cùng một chỗ | trung bình |
