@@ -88,9 +88,10 @@ shoplab:
       username: ${POSTGRES_USER:shoplab}
       password: ${POSTGRES_PASSWORD:}
       pool:
-        # Pool đọc tách khỏi pool ghi: hết connection ở replica chỉ làm chậm đường đọc, không được
-        # kéo đường ghi xuống theo.
-        maximum-pool-size: ${DB_REPLICA_POOL_MAX_SIZE:5}
+        # SL-4.5: trần connection của pool ĐỌC (replica). Số này có bằng chứng đo, không phải cảm
+        # tính: replica pool 5 ⇒ p99 94,0 ms ở 100 VU; lên 20 ⇒ 50,8 ms (−46 %); 50 ⇒ 54,3 ms
+        # (không tốt hơn) ⇒ **20**. Xem `docs/reports/scale-phase-4-baseline.md` §10.
+        maximum-pool-size: ${DB_REPLICA_POOL_MAX_SIZE:20}
         minimum-idle: 1
         connection-timeout-ms: 3000
         # -1 = không chết lúc khởi động khi replica chưa basebackup xong (compose up song song).

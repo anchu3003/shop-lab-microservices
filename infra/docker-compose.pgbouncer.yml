@@ -1,0 +1,27 @@
+# ==============================================================================
+# docker-compose.pgbouncer.yml — override CHỈ dùng khi đo pooler (SL-4.5)
+#
+# Vì sao phải là file riêng (bẫy đã gặp): biến môi trường truyền cho `docker compose` (vd
+# `SPRING_DATASOURCE_URL=... docker compose up`) **không** tự vào container — compose chỉ đưa vào
+# container những biến được **khai báo** ở `environment:`. Thiếu file này thì phép đo "qua pgbouncer"
+# thực chất vẫn nối thẳng Postgres, và số ra giống hệt Hikari (tự lừa mình).
+#
+# Cách dùng:
+#   docker compose -f infra/docker-compose.yml -f infra/docker-compose.pgbouncer.yml \
+#     --profile pgbouncer up -d pgbouncer pgbouncer-replica catalog-service order-service
+#
+# ⚠️ `prepareThreshold=0` là BẮT BUỘC với `pool_mode=transaction`: JDBC mặc định prepare statement
+# sau 5 lần dùng ⇒ backend đổi giữa các lần ⇒ `prepared statement "S_1" already exists`.
+# Đặt URL qua biến để đo được cả 2 phía của bẫy:
+#   CATALOG_JDBC_URL='jdbc:postgresql://pgbouncer:6432/catalog'          # thiếu param ⇒ LỖI (cố ý)
+#   CATALOG_JDBC_URL='jdbc:postgresql://pgbouncer:6432/catalog?prepareThreshold=0'
+# ==============================================================================
+services:
+  catalog-service:
+    environment:
+      SPRING_DATASOURCE_URL: ${CATALOG_JDBC_URL:-jdbc:postgresql://pgbouncer:6432/catalog?prepareThreshold=0}
+      SHOPLAB_DATASOURCE_READ_URL: ${CATALOG_READ_JDBC_URL:-jdbc:postgresql://pgbouncer-replica:6432/catalog?prepareThreshold=0}
+  order-service:
+    environment:
+      SPRING_DATASOURCE_URL: ${ORDER_JDBC_URL:-jdbc:postgresql://pgbouncer:6432/order?prepareThreshold=0}
+      SHOPLAB_DATASOURCE_READ_URL: ${ORDER_READ_JDBC_URL:-jdbc:postgresql://pgbouncer-replica:6432/order?prepareThreshold=0}
