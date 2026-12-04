@@ -31,7 +31,7 @@ class IdempotencyServiceTest {
   private final IdempotencyService service =
       new IdempotencyService(
           repository,
-          new OrderProperties(Duration.ofHours(24), Duration.ofHours(1), 200),
+          new OrderProperties(Duration.ofHours(24), Duration.ofHours(1), 200, 3),
           Clock.fixed(NOW, ZoneOffset.UTC));
 
   private static IdempotencyRecord record(IdempotencyStatus status, String hash) {

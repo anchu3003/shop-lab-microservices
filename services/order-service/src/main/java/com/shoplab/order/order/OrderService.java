@@ -7,6 +7,7 @@ import com.shoplab.order.idempotency.IdempotencyRecord;
 import com.shoplab.order.idempotency.IdempotencyService;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -139,7 +140,8 @@ public class OrderService {
           ErrorCode.CONFLICT,
           "Đơn đã ở trạng thái cuối (" + order.status() + "), không chuyển sang " + target);
     }
-    if (orders.markStatus(orderId, order.status(), target, now) == 0) {
+    Optional<Instant> orderCreatedAt = orders.markStatus(orderId, order.status(), target, now);
+    if (orderCreatedAt.isEmpty()) {
       OrderRecord current =
           orders
               .findById(orderId)
@@ -154,7 +156,7 @@ public class OrderService {
               + "), không chuyển sang "
               + target);
     }
-    orders.insertHistory(orderId, order.status(), target, reason, now);
+    orders.insertHistory(orderId, orderCreatedAt.get(), order.status(), target, reason, now);
     LOG.info("order {} status: {} -> {}", orderId, order.status(), target);
     return OrderResponse.from(order.withStatus(target, now), orders.findItems(orderId));
   }
@@ -171,21 +173,33 @@ public class OrderService {
    *
    * <p>Phân trang offset (giống catalog) — đủ cho Phase 2; keyset khi số đơn lớn (điều kiện revisit
    * ở `TD-6`).
+   *
+   * <p>{@code from}/{@code to} (`SL-4.6`): khoảng {@code created_at}, {@code to} exclusive,
+   * ISO-8601 instant. Đây <b>không</b> phải filter cho đẹp — nó là điều kiện để Postgres **prune
+   * partition** của bảng {@code orders} (RANGE theo tháng). Không truyền ⇒ giữ hành vi cũ (mọi đơn)
+   * nhưng mọi partition đều bị mở; danh sách "đơn của tôi" của một buyer thật hầu như luôn nên kèm
+   * khoảng thời gian.
    */
   @Transactional(readOnly = true)
-  public OrderPage list(UUID actorId, boolean admin, String pageRaw, String sizeRaw) {
+  public OrderPage list(
+      UUID actorId, boolean admin, String pageRaw, String sizeRaw, String fromRaw, String toRaw) {
     int page = parseNonNegative(pageRaw, 0, "page");
     int size = parseNonNegative(sizeRaw, 20, "size");
     if (size < 1 || size > 100) {
       throw new AppException(ErrorCode.VALIDATION_ERROR, "size phải trong khoảng 1..100");
     }
+    Instant from = parseInstant(fromRaw, "from");
+    Instant to = parseInstant(toRaw, "to");
+    if (from != null && to != null && !from.isBefore(to)) {
+      throw new AppException(ErrorCode.VALIDATION_ERROR, "from phải trước to");
+    }
     UUID ownerFilter = admin ? null : actorId;
-    List<OrderRecord> content = orders.findByUser(ownerFilter, page * size, size);
+    List<OrderRecord> content = orders.findByUser(ownerFilter, from, to, page * size, size);
     List<OrderResponse> responses =
         content.stream()
             .map(order -> OrderResponse.from(order, orders.findItems(order.id())))
             .toList();
-    long total = orders.countByUser(ownerFilter);
+    long total = orders.countByUser(ownerFilter, from, to);
     int totalPages = (int) Math.ceil((double) total / size);
     return new OrderPage(responses, page, size, total, totalPages);
   }
@@ -240,6 +254,19 @@ public class OrderService {
                     item.qty(),
                     null))
         .toList();
+  }
+
+  private static Instant parseInstant(String raw, String field) {
+    if (raw == null || raw.isBlank()) {
+      return null;
+    }
+    try {
+      return Instant.parse(raw.trim());
+    } catch (DateTimeParseException ex) {
+      throw new AppException(
+          ErrorCode.VALIDATION_ERROR,
+          field + " phải là ISO-8601 instant (vd 2026-01-01T00:00:00Z): " + raw);
+    }
   }
 
   private static int parseNonNegative(String raw, int defaultValue, String field) {

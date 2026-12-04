@@ -3,6 +3,7 @@ package com.shoplab.order.order;
 import com.shoplab.order.idempotency.IdempotencyService;
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -60,7 +61,8 @@ public class OrderWriter {
   @Transactional
   public void createPending(OrderRecord order, List<OrderItemRecord> items) {
     orders.insert(order, items);
-    orders.insertHistory(order.id(), null, OrderStatus.PENDING_PAYMENT, null, order.createdAt());
+    orders.insertHistory(
+        order.id(), order.createdAt(), null, OrderStatus.PENDING_PAYMENT, null, order.createdAt());
   }
 
   /** Gắn payment intent vào order (sau khi payment-service tạo xong). */
@@ -98,10 +100,16 @@ public class OrderWriter {
   }
 
   private boolean transitionPending(UUID orderId, OrderStatus to, String reason, Instant now) {
-    if (orders.markStatus(orderId, OrderStatus.PENDING_PAYMENT, to, now) != 1) {
+    // markStatus trả `created_at` qua RETURNING ⇒ dùng luôn cho history. FK là composite
+    // (order_id, order_created_at) vì `orders` partitioned theo tháng ⇒ history buộc phải trỏ đúng
+    // đơn ở đúng partition, không chỉ đúng id.
+    Optional<Instant> orderCreatedAt =
+        orders.markStatus(orderId, OrderStatus.PENDING_PAYMENT, to, now);
+    if (orderCreatedAt.isEmpty()) {
       return false;
     }
-    orders.insertHistory(orderId, OrderStatus.PENDING_PAYMENT, to, reason, now);
+    orders.insertHistory(
+        orderId, orderCreatedAt.get(), OrderStatus.PENDING_PAYMENT, to, reason, now);
     return true;
   }
 }

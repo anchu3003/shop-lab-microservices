@@ -68,13 +68,20 @@ public class OrderController {
    * <p>Chấp nhận cũ trong khoảng replica lag: khách vừa tạo đơn có thể mở danh sách mà chưa thấy
    * đơn đó (vài ms ở máy dev, vài trăm ms khi replica bận). Nhất quán cho <b>quyết định tiền</b>
    * (checkout) không đi qua đường này — nó đọc primary qua saga.
+   *
+   * <p>{@code from}/{@code to} (SL-4.6): khoảng {@code created_at} (ISO-8601, {@code to}
+   * exclusive). Truyền vào để Postgres <b>prune partition</b> — bảng {@code orders} partition theo
+   * tháng nên không có khoảng thời gian là mở toàn bộ partition.
    */
   @GetMapping
   public OrderPage list(
       @RequestParam(required = false) String page,
       @RequestParam(required = false) String size,
+      @RequestParam(required = false) String from,
+      @RequestParam(required = false) String to,
       @AuthenticationPrincipal Jwt jwt) {
-    return readRouting.onReplica(() -> service.list(userId(jwt), isAdmin(jwt), page, size));
+    return readRouting.onReplica(
+        () -> service.list(userId(jwt), isAdmin(jwt), page, size, from, to));
   }
 
   /** Xác nhận đã thanh toán: PENDING_PAYMENT → CONFIRMED. */

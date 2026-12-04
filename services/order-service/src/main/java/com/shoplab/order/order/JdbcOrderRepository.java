@@ -85,12 +85,17 @@ public class JdbcOrderRepository implements OrderRepository {
       jdbc.sql(
               """
               insert into order_items
-                (id, order_id, sku_id, sku_code, title, unit_price, currency, qty, line_total)
+                (id, order_id, order_created_at, sku_id, sku_code, title, unit_price, currency, qty,
+                 line_total)
               values
-                (:id, :orderId, :skuId, :skuCode, :title, :unitPrice, :currency, :qty, :lineTotal)
+                (:id, :orderId, :orderCreatedAt, :skuId, :skuCode, :title, :unitPrice, :currency,
+                 :qty, :lineTotal)
               """)
           .param("id", item.id())
           .param("orderId", order.id())
+          // FK composite (order_id, order_created_at) → orders (id, created_at): item phải mang
+          // created_at của đơn, nếu không insert bị từ chối.
+          .param("orderCreatedAt", Timestamp.from(order.createdAt()))
           .param("skuId", item.skuId())
           .param("skuCode", item.skuCode())
           .param("title", item.title())
@@ -103,14 +108,21 @@ public class JdbcOrderRepository implements OrderRepository {
   }
 
   @Override
-  public int markStatus(UUID orderId, OrderStatus from, OrderStatus to, Instant now) {
+  public Optional<Instant> markStatus(UUID orderId, OrderStatus from, OrderStatus to, Instant now) {
+    // RETURNING created_at: đơn nằm trong partition theo tháng nên history phải ghi kèm
+    // order_created_at (FK composite). Lấy luôn ở đây để không phải SELECT thêm lần nữa.
     return jdbc.sql(
-            "update orders set status = :to, updated_at = :now where id = :id and status = :from")
+            """
+            update orders set status = :to, updated_at = :now
+             where id = :id and status = :from
+            returning created_at
+            """)
         .param("id", orderId)
         .param("from", from.name())
         .param("to", to.name())
         .param("now", Timestamp.from(now))
-        .update();
+        .query((rs, rowNum) -> rs.getTimestamp("created_at").toInstant())
+        .optional();
   }
 
   @Override
@@ -128,14 +140,21 @@ public class JdbcOrderRepository implements OrderRepository {
 
   @Override
   public void insertHistory(
-      UUID orderId, OrderStatus from, OrderStatus to, String reason, Instant now) {
+      UUID orderId,
+      Instant orderCreatedAt,
+      OrderStatus from,
+      OrderStatus to,
+      String reason,
+      Instant now) {
     jdbc.sql(
             """
-            insert into order_status_history (id, order_id, from_status, to_status, reason, created_at)
-            values (:id, :orderId, :from, :to, :reason, :now)
+            insert into order_status_history
+              (id, order_id, order_created_at, from_status, to_status, reason, created_at)
+            values (:id, :orderId, :orderCreatedAt, :from, :to, :reason, :now)
             """)
         .param("id", UUID.randomUUID())
         .param("orderId", orderId)
+        .param("orderCreatedAt", Timestamp.from(orderCreatedAt))
         .param("from", from == null ? null : from.name(), java.sql.Types.VARCHAR)
         .param("to", to.name())
         .param("reason", reason, java.sql.Types.VARCHAR)
@@ -144,27 +163,60 @@ public class JdbcOrderRepository implements OrderRepository {
   }
 
   @Override
-  public List<OrderRecord> findByUser(UUID userId, int offset, int limit) {
-    String sql =
-        SELECT_ORDER
-            + (userId == null ? "" : " where user_id = :userId")
-            + " order by created_at desc, id limit :limit offset :offset";
-    JdbcClient.StatementSpec spec = jdbc.sql(sql).param("limit", limit).param("offset", offset);
+  public List<OrderRecord> findByUser(
+      UUID userId, Instant from, Instant to, int offset, int limit) {
+    // `created_at` trong WHERE là điều kiện để Postgres PRUNE partition (bảng RANGE theo tháng).
+    // Không có nó ⇒ quét mọi partition; có nó ⇒ chỉ partition giao với khoảng được mở.
+    StringBuilder where = new StringBuilder(" where 1 = 1");
     if (userId != null) {
-      spec = spec.param("userId", userId);
+      where.append(" and user_id = :userId");
     }
+    if (from != null) {
+      where.append(" and created_at >= :from");
+    }
+    if (to != null) {
+      where.append(" and created_at < :to");
+    }
+    JdbcClient.StatementSpec spec =
+        jdbc.sql(SELECT_ORDER + where + " order by created_at desc, id limit :limit offset :offset")
+            .param("limit", limit)
+            .param("offset", offset);
+    spec = bindRange(spec, userId, from, to);
     return spec.query(this::mapOrder).list();
   }
 
   @Override
-  public long countByUser(UUID userId) {
-    String sql = "select count(*) from orders" + (userId == null ? "" : " where user_id = :userId");
-    JdbcClient.StatementSpec spec = jdbc.sql(sql);
+  public long countByUser(UUID userId, Instant from, Instant to) {
+    StringBuilder where = new StringBuilder(" where 1 = 1");
     if (userId != null) {
-      spec = spec.param("userId", userId);
+      where.append(" and user_id = :userId");
     }
+    if (from != null) {
+      where.append(" and created_at >= :from");
+    }
+    if (to != null) {
+      where.append(" and created_at < :to");
+    }
+    JdbcClient.StatementSpec spec = jdbc.sql("select count(*) from orders" + where);
+    spec = bindRange(spec, userId, from, to);
     Long count = spec.query(Long.class).single();
     return count == null ? 0 : count;
+  }
+
+  private static JdbcClient.StatementSpec bindRange(
+      JdbcClient.StatementSpec spec, UUID userId, Instant from, Instant to) {
+    // Bind theo đúng thứ tự đã xuất hiện trong WHERE (userId → from → to).
+    JdbcClient.StatementSpec bound = spec;
+    if (userId != null) {
+      bound = bound.param("userId", userId);
+    }
+    if (from != null) {
+      bound = bound.param("from", Timestamp.from(from));
+    }
+    if (to != null) {
+      bound = bound.param("to", Timestamp.from(to));
+    }
+    return bound;
   }
 
   private OrderRecord mapOrder(ResultSet rs, int rowNum) throws SQLException {

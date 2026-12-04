@@ -7,7 +7,7 @@
 | | |
 |---|---|
 | **Ticket đang làm** | — |
-| **Ticket tiếp theo** | `SL-4.6` — Partition `orders` theo tháng (declarative) + đo p99 list |
+| **Ticket tiếp theo** | `SL-4.7` — Flash sale (1/2): atomic stock counter (Redis Lua) + pre-warm |
 | **Số ticket chi tiết hiện có** | 66 (Phase 0: 8 · Phase 1: 19 · Phase 2: 15 · Phase 3: 12 — đã archive · Phase 4: **13** — đang mở) |
 
 ---
@@ -319,7 +319,7 @@ chặn Phase 4**) · `TD-31` (không có refund) · `TD-33` (`min_price` chưa t
 | 3 | `SL-4.3` | **Rate limit ở gateway** (token bucket Redis + Lua) — trả `TD-21` + phần limit của `TD-22` | M | ✅ Done |
 | 4 | `SL-4.4` | **Read replica** (streaming thật) + routing read/write + đo **replica lag** | M | ✅ Done |
 | 5 | `SL-4.5` | **Connection pool**: đo điểm gãy (Hikari × pgbouncer) | S | ✅ Done |
-| 6 | `SL-4.6` | **Partition `orders` theo tháng** + pruning + đo p99 list | M | Todo |
+| 6 | `SL-4.6` | **Partition `orders` theo tháng** + pruning + đo p99 list | M | ✅ Done |
 | 7 | `SL-4.7` | **Flash sale (1/2)**: atomic stock counter (Redis Lua) + pre-warm | M | Todo |
 | 8 | `SL-4.8` | **Flash sale (2/2)**: degradation + backpressure + báo cáo spike | M | Todo |
 | 9 | `SL-4.9` | **Keyset pagination** (thay offset) — trả `TD-6` | S | Todo |
@@ -344,7 +344,8 @@ chặn Phase 4**) · `TD-31` (không có refund) · `TD-33` (`min_price` chưa t
 (invalidate trước commit) · `TD-40` (chi phí round-trip Redis của rate limit chưa tách được khỏi nhiễu) · `TD-41`
 (replica không auto-fallback) · `TD-42` (SELECT by-id thừa ở `save()`) · `TD-43` (`GET /v1/orders` không
 read-your-write) · `TD-44` (lag tự đếm — chờ metric Phase 6) · `TD-45` (drill chưa sample replica) ·
-`TD-46` (đo tải ghi phải reset `reserved` bằng SQL tay).
+`TD-46` (đo tải ghi phải reset `reserved` bằng SQL tay) · `TD-47` (tra đơn theo `id` không prune được) ·
+`TD-48` (e2e-async recreate cả Postgres khi compose drift).
 
 **Debt còn mở sau phase (dự kiến)**: `TD-1`, `TD-2`, `TD-5`, `TD-8`–`TD-11`, `TD-13`, `TD-16`–`TD-20`, `TD-26`, `TD-31`–`TD-34` — §7.
 
@@ -1104,7 +1105,7 @@ raw `/tmp/pool-drill-1796223319` (P1) + `/tmp/pool-final` (P1b/P2), bảng đầ
 
 | Trường | Giá trị |
 |---|---|
-| **Trạng thái** | Todo |
+| **Trạng thái** | ✅ Done |
 | **Phase** | 4 — Scale & performance |
 | **Phụ thuộc** | `SL-4.1` (đo list paging) · đi cùng `SL-4.9` rất hợp |
 | **Ước lượng** | M |
@@ -1153,10 +1154,98 @@ raw `/tmp/pool-drill-1796223319` (P1) + `/tmp/pool-final` (P1b/P2), bảng đầ
 - Migration trên volume dev có thể lock bảng — chấp nhận downtime local; cách làm ở môi trường thật (create new + backfill +
   swap) là **ngoài scope**.
 
-**Kết quả verify** *(điền khi Done)*
+**Kết quả verify** *(chạy thật 2026-12-04, stack local, 174.266 đơn / 12 tháng)*
 
-**Learning note** *(điền khi Done)*
+**1. Schema + migrate (`V6__partition_orders_by_month.sql`) — AC #1, #2**
 
+| Kiểm | Kết quả |
+|---|---|
+| `relkind` của `orders` | **`p`** |
+| Số partition | **15** (`orders_2026_01` … `orders_2027_03`, cận UTC tường minh) |
+| Row trước → sau | 174.266 → **174.266** |
+| `sum(total)` trước → sau | 37.522.938.000,00 → **37.522.938.000,00** |
+
+```
+Migrating schema "public" to version "6 - partition orders by month"
+DB: V6: đã tạo 14 partition cho orders
+DB: V6: migrate OK — 174266 row, sum(total) = 37522938000.00
+Successfully applied 1 migration to schema "public", now at version v6 (execution time 00:06.205s)
+partition orders: đã tạo orders_2027_03 (2027-03-01T00:00:00Z → 2027-04-01T00:00:00Z)
+partition orders: tổng partition hiện có 15
+```
+
+→ Assert `count`/`sum` nằm **trong** migration (lệch ⇒ app không lên) + job khởi động bù tháng thứ 3.
+
+**2. Pruning — `EXPLAIN (ANALYZE, BUFFERS)`, đúng SQL repository phát ra — AC #3**
+
+| Truy vấn | Trước migrate | Sau migrate |
+|---|---|---|
+| buyer, **không** filter, offset 10.000 | Bitmap Heap Scan + Sort 3,5 MB trên 17.826 row → **50,5 ms** | Append **15 partition** + Sort → **10,1 ms** |
+| buyer **+ `from`/`to`** 1 tháng, offset 800 | index scan → **0,353 ms** | **1 partition** (`orders_2026_11`) → **0,185 ms** |
+| admin, **không** filter, offset 20.000 | Gather Merge + Sort **external merge 8,7 MB ra đĩa** → **30,6 ms** | 15 partition, index `(created_at DESC, id)` → **4,9 ms** |
+| admin **+ `from`/`to`** | **25,7 ms** | **1 partition** → **2,4 ms** |
+
+**3. p99 `GET /v1/orders` (k6 `read-orders.js`, 20 VU × 45 s, cùng buổi đo) — AC #4**
+
+| Phase | Variant | RPS | p50 | p95 | p99 | err |
+|---|---|---|---|---|---|---|
+| before | buyer, không filter, page 500 | 684,0 | 25,8 | 45,4 | **59,2 ms** | 0,00 % |
+| after | buyer, không filter, page 500 | 972,3 | 17,9 | 33,0 | **43,7 ms** | 0,00 % |
+| before | buyer, `from`/`to` = tháng trước, page 40 | 1.037,5 | 17,3 | 28,3 | **34,9 ms** | 0,00 % |
+| after | buyer, `from`/`to` = tháng trước, page 40 | 1.992,5 | 8,9 | 14,7 | **18,3 ms** | 0,00 % |
+
+- Có filter: p99 **34,9 → 18,3 ms (−48 %)**, RPS ×1,9 ⇒ **đạt ≥ 30 %**.
+- Không filter: p99 **59,2 → 43,7 ms (−26 %)** — dưới ngưỡng, và đó là **kết luận đúng**: không có `created_at`
+  trong WHERE thì không prune (EXPLAIN chạm **15/15** partition).
+
+**4. Tháng kế tiếp — AC #5**
+
+```
+-- check: insert 1 đơn vào tháng kế tiếp (created_at=2027-01-01T00:00:00Z)
+6fa28110-e4de-4055-9dae-1854e51f8b31 @ 2027-01-01 00:00:00+00
+INSERT 0 1
+   OK: insert vào tháng kế tiếp thành công (partition đã được tạo trước)
+```
+(dòng thử đã xoá; `partition hiện có: 15`)
+
+**5. Hồi quy — AC #6**
+
+- `bash tools/e2e-checkout.sh` → **27 PASS / 0 FAIL**
+- `bash tools/e2e-async.sh` → **48 PASS / 0 FAIL** (lần đầu FAIL 4/9 vì hạ tầng — xem Learning note)
+- `mvn -o -pl packages/service-commons,services/order-service -DskipITs verify` → **BUILD SUCCESS**
+  (order-service **89 test**, `jacoco` gate OK, `spotless` OK)
+- `bash tools/secret-scan.sh` → exit 0
+
+**Lệnh tự verify**
+
+```bash
+bash tools/load/seed.sh
+bash tools/partition-drill.sh --seed-orders                     # 12 tháng × 1.000 đơn
+bash tools/partition-drill.sh --phase before                    # schema CHƯA partition
+docker compose -f infra/docker-compose.yml --env-file .env build order-service
+docker compose -f infra/docker-compose.yml --env-file .env up -d --no-deps order-service
+bash tools/partition-drill.sh --phase after --out /tmp/partition-final
+bash tools/partition-drill.sh --check-next-month
+```
+
+**Learning note**
+
+- **Partition không tự làm query nhanh — `WHERE` mới làm.** Cùng bảng, cùng index: query có `created_at` chạm
+  **1** partition, query không có chạm **15**. Vì vậy ticket này phải sửa **API** (`from`/`to`), không chỉ sửa schema.
+  Đây đúng là lý do nhiều team "đã partition" mà p99 không đổi.
+- **Cái giá của FK**: PK bảng partitioned buộc chứa cột partition ⇒ `(id, created_at)`; FK con phải composite ⇒
+  `order_items` + `order_status_history` phải mang `order_created_at`. Bù lại **0** round-trip thêm, vì
+  `UPDATE … RETURNING created_at` trả luôn giá trị cần ghi history.
+- **Cải thiện ở list admin một phần đến từ index mới**, không phải partition: trước đó `order by created_at`
+  toàn bảng không có index dùng được ⇒ sort 8,7 MB ra đĩa. Ghi rõ để không tự lừa mình ("partition nhanh 6×").
+- **Cận partition phải là UTC tường minh** (`...T00:00:00Z`); `date_trunc` theo timezone server tạo "lỗ hổng"
+  quanh giao tháng — triệu chứng chỉ xuất hiện 1 lần/tháng nên rất dễ bị bỏ qua.
+- **Job tạo partition phải chạy cả lúc khởi động**: job theo lịch chỉ cứu được nếu process còn sống. Idempotent
+  (`CREATE TABLE IF NOT EXISTS` + kiểm `pg_class`) nên gọi thừa vô hại.
+- **Không dùng `DEFAULT` partition**: biến "thiếu partition" từ lỗi rõ ràng thành lỗi âm thầm, và làm `ATTACH`
+  partition mới phải quét default (lock nặng).
+- **Bẫy harness**: `e2e-async.sh` recreate cả `postgres` giữa bài test (compose `up` không `--no-deps` + config
+  drift) ⇒ 500/400/401 giả. Bài học: **phân loại FAIL trước khi tin** — đọc log DB trước khi nghi code (`TD-48`).
 ### SL-4.7 — Flash sale (1/2): atomic stock counter (Redis Lua) + pre-warm
 
 | Trường | Giá trị |
@@ -1592,3 +1681,6 @@ Mục tiêu: các pattern nâng cao, chỉ làm khi đã vững nền.
 | `TD-44` | Lag replica đang được **tự đếm** (`LagSamples` + `/debug/replication`) thay vì metric chuẩn: percentile tự viết, cửa sổ 60 mẫu, không scrape được từ ngoài | SL-4.4 | Phase 6 (khi có Prometheus/OpenTelemetry): thay bằng counter/histogram thật + alert theo SLO, giữ endpoint debug làm công cụ drill | thấp |
 | `TD-45` | `tools/pool-drill.sh` chỉ sample `pg_stat_activity` trên **primary**; trạng thái pool **đọc** (replica) phải suy ra từ p99 + cấu hình, không thấy trực tiếp "active chạm trần" trên replica | SL-4.5 | Lần tới cần chứng minh nghẽn pool ở đường đọc bằng `active` (vd khi thêm replica thứ 2 hoặc đổi pooler): thêm sample trên `shoplab-postgres-replica` (cùng khuôn `pg()` với container khác) | thấp |
 | `TD-46` | Đo tải **ghi** phải reset `stock.reserved` bằng SQL tay (`tools/pool-drill.sh` hàm `restock`) vì không có API/route reset `reserved`; ai chạy k6 checkout mà quên là nhận `err 98 %` giả (409 hết hàng) | SL-4.5 | Khi có thêm kịch bản tải ghi (flash sale `SL-4.7`/`4.8`) hoặc khi test tải ghi vào CI: tách `tools/load/reset-fixture.sh` (stock + reservation + cart) để mọi harness gọi cùng một chỗ | trung bình |
+| `TD-47` | `GET /v1/orders/{id}` (và `markStatus`/`attachPaymentIntent`) tra theo `id` **không có** `created_at` ⇒ trên bảng partitioned chúng mở **toàn bộ** partition, không prune được (chấp nhận được với 15 partition, sẽ đau khi 60+) | SL-4.6 | Khi số partition > 36 hoặc p99 `GET /v1/orders/{id}` vượt 50 ms: thêm `created_at` (hoặc tháng) vào path/query để prune, hoặc giữ map `order_id → created_at` trong Redis | trung bình |
+| `TD-48` | `tools/e2e-async.sh` (`set_fail_mode`) chạy `compose up -d notification-service` **không** `--no-deps` ⇒ khi compose config drift, compose recreate cả **dependency** (gồm `postgres`) giữa bài e2e ⇒ FAIL giả (đã gặp ở `SL-4.6`: 4 PASS/5 FAIL, chạy lại thì 48/48) | SL-4.6 | Ngay khi sửa harness lần tới (hoặc nếu e2e flaky trong CI): thêm `--no-deps` + kiểm `docker ps` trước khi chạy; cân nhắc `docker compose up -d --wait` một lần ở đầu script | trung bình |
+
