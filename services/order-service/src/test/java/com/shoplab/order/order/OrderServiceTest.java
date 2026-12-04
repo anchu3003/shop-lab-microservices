@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -30,6 +31,8 @@ import tools.jackson.databind.ObjectMapper;
 class OrderServiceTest {
 
   private static final Instant NOW = Instant.parse("2026-11-07T10:00:00Z");
+  private static final Instant FROM = Instant.parse("2026-11-01T00:00:00Z");
+  private static final Instant TO = Instant.parse("2026-12-01T00:00:00Z");
   private static final UUID USER = UUID.fromString("11111111-1111-4111-8111-000000000001");
   private static final UUID OTHER = UUID.fromString("11111111-1111-4111-8111-000000000002");
 
@@ -129,7 +132,7 @@ class OrderServiceTest {
     OrderRecord pending = order(USER, OrderStatus.PENDING_PAYMENT);
     when(orders.findById(pending.id())).thenReturn(Optional.of(pending));
     when(orders.markStatus(pending.id(), OrderStatus.PENDING_PAYMENT, OrderStatus.CONFIRMED, NOW))
-        .thenReturn(1);
+        .thenReturn(Optional.of(pending.createdAt()));
     when(orders.findItems(pending.id())).thenReturn(List.of());
 
     OrderResponse response =
@@ -138,7 +141,12 @@ class OrderServiceTest {
     assertThat(response.status()).isEqualTo(OrderStatus.CONFIRMED);
     verify(orders)
         .insertHistory(
-            pending.id(), OrderStatus.PENDING_PAYMENT, OrderStatus.CONFIRMED, "payment ok", NOW);
+            pending.id(),
+            pending.createdAt(),
+            OrderStatus.PENDING_PAYMENT,
+            OrderStatus.CONFIRMED,
+            "payment ok",
+            NOW);
   }
 
   @Test
@@ -151,7 +159,7 @@ class OrderServiceTest {
     assertThat(
             service.changeStatus(confirmed.id(), OrderStatus.CONFIRMED, null, USER, false).status())
         .isEqualTo(OrderStatus.CONFIRMED);
-    verify(orders, never()).insertHistory(any(), any(), any(), any(), any());
+    verify(orders, never()).insertHistory(any(), any(), any(), any(), any(), any());
   }
 
   @Test
@@ -181,15 +189,29 @@ class OrderServiceTest {
   @Test
   @DisplayName("list: buyer chỉ thấy đơn của mình (ownerFilter = userId), admin thấy tất cả (null)")
   void listShouldScopeByRole() {
-    when(orders.findByUser(any(), any(Integer.class), any(Integer.class))).thenReturn(List.of());
-    when(orders.countByUser(any())).thenReturn(0L);
+    when(orders.findByUser(any(), any(), any(), any(Integer.class), any(Integer.class)))
+        .thenReturn(List.of());
+    when(orders.countByUser(any(), any(), any())).thenReturn(0L);
 
-    service.list(USER, false, null, null);
+    service.list(USER, false, null, null, null, null);
     ArgumentCaptor<UUID> filter = ArgumentCaptor.forClass(UUID.class);
-    verify(orders).findByUser(filter.capture(), eq(0), eq(20));
+    verify(orders).findByUser(filter.capture(), isNull(), isNull(), eq(0), eq(20));
     assertThat(filter.getValue()).isEqualTo(USER);
 
-    service.list(USER, true, "1", "5");
-    verify(orders).findByUser(eq(null), eq(5), eq(5));
+    service.list(USER, true, "1", "5", FROM.toString(), TO.toString());
+    verify(orders).findByUser(eq(null), eq(FROM), eq(TO), eq(5), eq(5));
+    verify(orders).countByUser(null, FROM, TO);
+  }
+
+  @Test
+  @DisplayName("list: from sai định dạng hoặc from >= to → 400, KHÔNG chạm DB")
+  void listShouldValidateRange() {
+    assertThatThrownBy(() -> service.list(USER, false, null, null, "2026-12-01", null))
+        .isInstanceOf(AppException.class)
+        .hasMessageContaining("ISO-8601");
+    assertThatThrownBy(() -> service.list(USER, false, null, null, TO.toString(), FROM.toString()))
+        .isInstanceOf(AppException.class)
+        .hasMessageContaining("from phải trước to");
+    verify(orders, never()).findByUser(any(), any(), any(), any(Integer.class), any(Integer.class));
   }
 }

@@ -323,3 +323,101 @@ request xếp hàng ở Hikari, không phải ở DB). **20 là mức đủ** (5
   nếu compose không khai biến đó (lần chạy đầu "qua pgbouncer" thực chất vẫn nối thẳng Postgres — số ra giống
   hệt Hikari). Đã tách `infra/docker-compose.pgbouncer.yml` để việc override là tường minh.
 - **Đo tải ghi phải reset dữ liệu**: `reserved` chạm trần ⇒ 409 hàng loạt (xem đầu §10).
+
+## 11. `SL-4.6` — partition `orders` theo tháng + pruning
+
+### 11.1. Dữ liệu & migration
+
+| Hạng mục | Trước | Sau |
+|---|---|---|
+| `relkind` của `orders` | `r` (bảng thường) | **`p`** (partitioned) |
+| Số partition | 0 | **15** (`orders_2026_01` … `orders_2027_03`) |
+| Row | 174.266 | **174.266** |
+| `sum(total)` | 37.522.938.000,00 | **37.522.938.000,00** |
+
+Dataset: 162.266 đơn có sẵn (dồn tháng 2026‑12 do các drill trước) + **12.000 đơn do drill seed** trải **12 tháng**
+(1.000/tháng) cho một buyer, để offset sâu có nghĩa. Seed bằng SQL — cần **khối lượng row**, không cần đi qua
+đường ghi (khác `seed.sh`, ở đó chính đường ghi là thứ được đo).
+
+Migration `V6` chạy 6,2 s; log thật:
+
+```
+Migrating schema "public" to version "6 - partition orders by month"
+DB: V6: đã tạo 14 partition cho orders
+DB: V6: migrate OK — 174266 row, sum(total) = 37522938000.00
+Successfully applied 1 migration to schema "public", now at version v6 (execution time 00:06.205s)
+partition orders: đã tạo orders_2027_03 (2027-03-01T00:00:00Z → 2027-04-01T00:00:00Z)
+partition orders: tổng partition hiện có 15
+```
+
+Hai dòng cuối là **job** (`OrderPartitionMaintenance`) chạy lúc khởi động — migration tạo tới `now + 2 tháng`,
+job bù thêm tháng thứ 3. Assert `count` + `sum(total)` nằm **trong** migration: lệch là `RAISE EXCEPTION`, app
+không lên (fail-closed).
+
+### 11.2. Pruning — `EXPLAIN (ANALYZE, BUFFERS)`
+
+Cùng SQL mà repository phát ra (`order by created_at desc, id`), cùng dataset:
+
+| Truy vấn | Trước migrate | Sau migrate |
+|---|---|---|
+| buyer, **không** filter, offset 10.000 | Bitmap Heap Scan + Sort (`quicksort`, 3,5 MB) trên 17.826 row → **50,5 ms** | Append **15 partition** + Sort → **10,1 ms** |
+| buyer **+ `from`/`to`** 1 tháng, offset 800 | Index scan `ix_orders_user_created` → **0,353 ms** | **1 partition** (`orders_2026_11`) → **0,185 ms** |
+| admin, **không** filter, offset 20.000 | Gather Merge + **Sort external merge 8,7 MB (ra đĩa)** → **30,6 ms** | Append 15 partition, index `(created_at DESC, id)` → **4,9 ms** |
+| admin **+ `from`/`to`** tháng hiện tại, offset 10.000 | **25,7 ms** | **1 partition** → **2,4 ms** |
+
+Đọc bảng này đúng cách:
+
+- **Có `created_at` trong WHERE ⇒ 1 partition.** Đây là toàn bộ lý do partition tồn tại.
+- **Không có `created_at` ⇒ mở cả 15 partition** (dòng 1 và 3). Không tệ hơn trước (nhờ index + bảng nhỏ hơn
+  nằm gọn trong cache), nhưng **không có pruning** — đúng cảnh báo trong ticket.
+- **Trung thực về nguồn gốc cải thiện ở dòng 3**: một phần lớn là do migration tạo thêm index
+  `ix_orders_created (created_at DESC, id)`. Trước đó `order by created_at` toàn bảng **không có index nào dùng
+  được** ⇒ sort 8,7 MB ra đĩa. Nếu chỉ partition mà không thêm index thì mức giảm sẽ nhỏ hơn nhiều.
+
+### 11.3. p99 `GET /v1/orders` (k6, 20 VU, 45 s, cùng buổi đo)
+
+| Phase | Variant | RPS | p50 | p95 | p99 | err |
+|---|---|---|---|---|---|---|
+| before | buyer, không filter, page 500 | 684,0 | 25,8 | 45,4 | **59,2 ms** | 0,00 % |
+| after | buyer, không filter, page 500 | 972,3 | 17,9 | 33,0 | **43,7 ms** | 0,00 % |
+| before | buyer, `from`/`to` = tháng trước, page 40 | 1.037,5 | 17,3 | 28,3 | **34,9 ms** | 0,00 % |
+| after | buyer, `from`/`to` = tháng trước, page 40 | 1.992,5 | 8,9 | 14,7 | **18,3 ms** | 0,00 % |
+
+- **Có filter: p99 34,9 → 18,3 ms (−48 %)**, RPS ×1,9 ⇒ đạt AC (≥ 30 %).
+- **Không filter: p99 59,2 → 43,7 ms (−26 %)**, RPS +42 % — dưới ngưỡng 30 %, và **đó là kết luận đúng**:
+  không có cột partition trong WHERE thì pruning không xảy ra.
+- `before` chạy trên **image cũ**: nó bỏ qua `from`/`to` (Spring MVC không bind param lạ), nên hai dòng `before`
+  là "hành vi hiện tại" — không phải "đã có filter". Đây là cách duy nhất so được cùng client, cùng request
+  shape mà không phải dựng schema thứ hai.
+
+### 11.4. Tháng kế tiếp
+
+```
+-- check: insert 1 đơn vào tháng kế tiếp (created_at=2027-01-01T00:00:00Z)
+6fa28110-e4de-4055-9dae-1854e51f8b31 @ 2027-01-01 00:00:00+00
+INSERT 0 1
+   OK: insert vào tháng kế tiếp thành công (partition đã được tạo trước)
+```
+
+### 11.5. Khuyến nghị
+
+- **Giữ `from`/`to` bắt buộc về mặt vận hành** (client nên luôn truyền): list "đơn của tôi trong 3 tháng gần
+  nhất" là truy vấn thật, và nó rẻ hơn ~2× ở p99.
+- **`partitionAheadMonths = 3`** + job chạy **cả lúc khởi động**: thiếu partition = ghi đơn chết, nên thà gọi
+  thừa (`CREATE TABLE IF NOT EXISTS`).
+- **Không** dùng `DEFAULT` partition (lý do trong Learning note của ticket).
+- Việc **không prune được** của `GET /v1/orders/{id}` (tra theo `id` không có `created_at`) là giới hạn đã biết
+  ⇒ `TD-47`.
+
+### 11.6. Bẫy đã kiểm chứng
+
+- **FK composite là bắt buộc, không phải lựa chọn**: `order_items` và `order_status_history` phải mang thêm
+  `order_created_at` thì mới trỏ được vào PK `(id, created_at)`. Muốn tránh round-trip đọc thêm, `markStatus`
+  dùng `UPDATE … RETURNING created_at`.
+- **Cận partition phải là UTC tường minh** (`...T00:00:00Z`): dùng `date_trunc` theo timezone của server sẽ
+  tạo "lỗ hổng" quanh giao tháng ⇒ insert rơi vào đúng lỗ đó và chết.
+- **`e2e-async` recreate cả Postgres**: `set_fail_mode()` gọi `compose up -d notification-service` **không** có
+  `--no-deps`; khi compose config drift (ở đây: diff local `restart: "no"`), compose recreate **dependency**,
+  gồm `postgres` ⇒ DB restart giữa bài e2e ⇒ 500/400/401 giả (`e2e-async` FAIL 4/9). Chạy lại sau
+  `docker compose up -d --wait` ⇒ 48/48. Ghi `TD-48`.
+

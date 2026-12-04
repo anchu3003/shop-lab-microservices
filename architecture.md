@@ -585,11 +585,21 @@ vouchers(id, code UNIQUE, type, value, max_discount, min_order, quota, used, loc
   └─ voucher_locks(id, voucher_id, order_id, status, subtotal, discount, expires_at)
        -- 1 row/ORDER; unique (order_id) WHERE status='LOCKED'; snapshot subtotal+discount lúc lock
 
-orders(id, user_id, status, subtotal, discount, total, currency, idempotency_key, payment_intent_id, created_at)
+orders(id, user_id, status, subtotal, discount, total, currency, idempotency_key, payment_intent_id,
+       created_at)
+  -- PARTITION BY RANGE (created_at), 1 partition/tháng `orders_YYYY_MM` (SL-4.6)
+  -- PK (id, created_at): Postgres buộc cột partition nằm trong PK ⇒ `id` mất unique một cột
+  -- Partition do job `OrderPartitionMaintenance` tạo TRƯỚC 3 tháng (thiếu = insert đơn chết)
+  -- Query chỉ prune khi WHERE có `created_at` ⇒ API list nhận `from`/`to` (vẫn giữ được hành vi cũ
+  --   khi không truyền, nhưng khi đó mở toàn bộ partition)
   -- CHECK status ∈ PENDING_PAYMENT|CONFIRMED|CANCELLED|EXPIRED; CHECK total = subtotal - discount
-  └─ order_items(id, order_id, sku_id, sku_code, title, unit_price, currency, qty, line_total)  -- snapshot, KHÔNG FK
+  └─ order_items(id, order_id, order_created_at, sku_id, sku_code, title, unit_price, currency,
+                 qty, line_total)
+       -- snapshot giá/tên SKU: KHÔNG FK sang catalog (ADR-0006 D3)
+       -- nhưng CÓ FK composite (order_id, order_created_at) → orders (id, created_at) ON DELETE CASCADE
        -- CHECK line_total = unit_price * qty
-  └─ order_status_history(id, order_id, from_status, to_status, reason, created_at)
+  └─ order_status_history(id, order_id, order_created_at, from_status, to_status, reason, created_at)
+       -- FK composite y như order_items; `order_created_at` lấy từ `UPDATE … RETURNING created_at`
 
 idempotency_keys(scope, key, request_hash, status, status_code, response_body, resource_id,
                  created_at, completed_at)   -- PK (scope, key); scope = "<userId>:<METHOD> <path>"; giữ 24h
